@@ -425,15 +425,15 @@ func (s *server) handleMJPEGStream(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) startHdmiPlayer(input string) error {
 	if _, err := exec.LookPath("mpv"); err == nil {
-		return s.hdmi.start(
+		return s.startCommandWithEnv(
 			"hdmi-player",
 			"mpv",
+			[]string{"XDG_RUNTIME_DIR=/run/pihub", "SDL_VIDEODRIVER=kmsdrm", "SDL_AUDIODRIVER=dummy"},
 			"--no-terminal",
 			"--really-quiet",
 			"--fs",
-			"--vo=gpu",
-			"--gpu-context=drm",
-			"--hwdec=auto-safe",
+			"--vo=drm",
+			"--hwdec=no",
 			"--profile=low-latency",
 			input,
 		)

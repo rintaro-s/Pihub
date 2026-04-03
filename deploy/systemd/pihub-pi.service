@@ -7,6 +7,11 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=/opt/pihub
+RuntimeDirectory=pihub
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/pihub
+Environment=SDL_VIDEODRIVER=kmsdrm
+Environment=SDL_AUDIODRIVER=dummy
 EnvironmentFile=-/etc/default/pihub-pi
 ExecStart=/usr/local/bin/pihub-pi $PIHUB_PI_FLAGS
 Restart=always

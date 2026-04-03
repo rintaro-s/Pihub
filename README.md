@@ -26,6 +26,7 @@ PiHubは、PCとRaspberry PiをLANケーブルで直結するだけで、PC画�
   - `pihub-pc --ensure-virtual-screen`
 - Pi HDMI出力
   - `mpv` / `ffplay` で受信映像をPiのHDMIへ直接全画面表示
+  - `pihub-pi.service` はCLI環境のままDRM/KMS前提で動作します
 - Web視聴
   - `http://<pi-ip>:8090/stream.mjpg` を直接配信
 - Webページ視聴

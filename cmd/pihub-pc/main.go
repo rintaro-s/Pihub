@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"context"
 	"flag"
 	"fmt"
@@ -21,6 +22,7 @@ type pcConfig struct {
 	FPS                 int
 	CaptureBackend      string
 	WaylandDisplay      string
+	WaylandOutput       string
 	TargetHost          string
 	HDMIPort            int
 	WebPort             int
@@ -38,6 +40,7 @@ func main() {
 	flag.IntVar(&cfg.FPS, "fps", 30, "capture fps")
 	flag.StringVar(&cfg.CaptureBackend, "capture-backend", "auto", "capture backend: auto|x11|wayland")
 	flag.StringVar(&cfg.WaylandDisplay, "wayland-display", envOrDefault("WAYLAND_DISPLAY", "wayland-0"), "Wayland display name (example: wayland-0)")
+	flag.StringVar(&cfg.WaylandOutput, "wayland-output", "", "Wayland output name; empty means auto-detect active Hyprland monitor")
 	flag.StringVar(&cfg.TargetHost, "target-host", "192.168.50.1", "Raspberry Pi IP")
 	flag.IntVar(&cfg.HDMIPort, "hdmi-port", 5000, "Raspberry Pi HDMI ingest port")
 	flag.IntVar(&cfg.WebPort, "web-port", 5001, "Raspberry Pi web relay ingest port")
@@ -123,21 +126,26 @@ func runWaylandPipeline(ctx context.Context, cfg pcConfig) error {
 	if _, err := exec.LookPath("wf-recorder"); err != nil {
 		return fmt.Errorf("wf-recorder not found, install it for Wayland capture")
 	}
+	outputName, err := resolveWaylandOutput(cfg)
+	if err != nil {
+		return err
+	}
 	hdmiURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.HDMIPort)
 	webURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.WebPort)
 	gop := strconv.Itoa(cfg.FPS * 2)
 
 	pipeline := strings.Join([]string{
 		"wf-recorder",
-		"-f -",
-		"-m matroska",
-		"-c " + cfg.VideoCodec,
+		"-o " + outputName,
+		"--file -",
+		"--muxer=matroska",
+		"--codec=libx264",
+		"--pixel-format=yuv420p",
+		"--framerate " + strconv.Itoa(cfg.FPS),
 		"-p preset=" + cfg.Preset,
 		"-p tune=zerolatency",
 		"-p keyint=" + gop,
-		"-x yuv420p",
-		"-r " + strconv.Itoa(cfg.FPS),
-		"| ffmpeg -hide_banner -loglevel warning -fflags nobuffer -flags low_delay -i - -an -c:v copy -f tee \"[f=mpegts]" + hdmiURL + "|[f=mpegts]" + webURL + "\"",
+		"| ffmpeg -hide_banner -loglevel warning -fflags nobuffer -flags low_delay -f matroska -i - -an -c:v copy -f tee \"[f=mpegts]" + hdmiURL + "|[f=mpegts]" + webURL + "\"",
 	}, " ")
 
 	cmd := exec.CommandContext(ctx, "bash", "-lc", pipeline)
@@ -145,6 +153,33 @@ func runWaylandPipeline(ctx context.Context, cfg pcConfig) error {
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(), "WAYLAND_DISPLAY="+cfg.WaylandDisplay)
 	return cmd.Run()
+}
+
+func resolveWaylandOutput(cfg pcConfig) (string, error) {
+	if strings.TrimSpace(cfg.WaylandOutput) != "" {
+		return strings.TrimSpace(cfg.WaylandOutput), nil
+	}
+	if _, err := exec.LookPath("hyprctl"); err == nil {
+		type hyprMonitor struct {
+			Name    string `json:"name"`
+			Focused bool   `json:"focused"`
+		}
+		out, err := exec.Command("hyprctl", "-j", "monitors").Output()
+		if err == nil {
+			var monitors []hyprMonitor
+			if jsonErr := json.Unmarshal(out, &monitors); jsonErr == nil {
+				for _, monitor := range monitors {
+					if monitor.Focused && strings.TrimSpace(monitor.Name) != "" {
+						return monitor.Name, nil
+					}
+				}
+				if len(monitors) > 0 && strings.TrimSpace(monitors[0].Name) != "" {
+					return monitors[0].Name, nil
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("wayland output could not be determined; pass --wayland-output explicitly")
 }
 
 func resolveCaptureBackend(cfg pcConfig) string {
