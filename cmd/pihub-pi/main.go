@@ -427,8 +427,14 @@ func (s *server) startHdmiPlayer(input string) error {
 	if _, err := exec.LookPath("mpv"); err == nil {
 		return s.startCommandWithEnv(
 			"hdmi-player",
+			"openvt",
+			[]string{"XDG_RUNTIME_DIR=/run/pihub"},
+			"-c", "1",
+			"-f",
+			"-s",
+			"-w",
+			"--",
 			"mpv",
-			[]string{"XDG_RUNTIME_DIR=/run/pihub", "SDL_VIDEODRIVER=kmsdrm", "SDL_AUDIODRIVER=dummy"},
 			"--no-terminal",
 			"--really-quiet",
 			"--fs",
@@ -442,8 +448,14 @@ func (s *server) startHdmiPlayer(input string) error {
 	if ffplayPath, err := exec.LookPath("ffplay"); err == nil {
 		return s.startCommandWithEnv(
 			"hdmi-player",
+			"openvt",
+			[]string{"XDG_RUNTIME_DIR=/run/pihub"},
+			"-c", "1",
+			"-f",
+			"-s",
+			"-w",
+			"--",
 			ffplayPath,
-			[]string{"SDL_VIDEODRIVER=kmsdrm", "SDL_AUDIODRIVER=dummy"},
 			"-hide_banner",
 			"-loglevel", "warning",
 			"-fflags", "nobuffer",

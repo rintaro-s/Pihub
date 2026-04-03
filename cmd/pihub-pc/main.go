@@ -134,25 +134,64 @@ func runWaylandPipeline(ctx context.Context, cfg pcConfig) error {
 	webURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.WebPort)
 	gop := strconv.Itoa(cfg.FPS * 2)
 
-	pipeline := strings.Join([]string{
-		"wf-recorder",
-		"-o " + outputName,
-		"--file -",
+	pipeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	wfCmd := exec.CommandContext(pipeCtx, "wf-recorder",
+		"-o", outputName,
+		"--file", "-",
 		"--muxer=matroska",
 		"--codec=libx264",
 		"--pixel-format=yuv420p",
-		"--framerate " + strconv.Itoa(cfg.FPS),
-		"-p preset=" + cfg.Preset,
-		"-p tune=zerolatency",
-		"-p keyint=" + gop,
-		"| ffmpeg -hide_banner -loglevel warning -fflags nobuffer -flags low_delay -f matroska -i - -an -c:v copy -f tee \"[f=mpegts]" + hdmiURL + "|[f=mpegts]" + webURL + "\"",
-	}, " ")
+		"--framerate", strconv.Itoa(cfg.FPS),
+		"-p", "preset="+cfg.Preset,
+		"-p", "tune=zerolatency",
+		"-p", "keyint="+gop,
+	)
+	wfCmd.Stderr = os.Stderr
+	wfCmd.Env = append(os.Environ(), "WAYLAND_DISPLAY="+cfg.WaylandDisplay)
+	wfOut, err := wfCmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
 
-	cmd := exec.CommandContext(ctx, "bash", "-lc", pipeline)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(), "WAYLAND_DISPLAY="+cfg.WaylandDisplay)
-	return cmd.Run()
+	ffCmd := exec.CommandContext(pipeCtx, "ffmpeg",
+		"-hide_banner",
+		"-loglevel", "warning",
+		"-fflags", "nobuffer",
+		"-flags", "low_delay",
+		"-f", "matroska",
+		"-i", "-",
+		"-an",
+		"-c:v", "copy",
+		"-f", "tee",
+		fmt.Sprintf("[f=mpegts]%s|[f=mpegts]%s", hdmiURL, webURL),
+	)
+	ffCmd.Stdout = os.Stdout
+	ffCmd.Stderr = os.Stderr
+	ffCmd.Stdin = wfOut
+	ffCmd.Env = append(os.Environ(), "WAYLAND_DISPLAY="+cfg.WaylandDisplay)
+
+	if err := wfCmd.Start(); err != nil {
+		return err
+	}
+	if err := ffCmd.Start(); err != nil {
+		cancel()
+		_ = wfCmd.Wait()
+		return err
+	}
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- wfCmd.Wait() }()
+	go func() { errCh <- ffCmd.Wait() }()
+
+	firstErr := <-errCh
+	cancel()
+	secondErr := <-errCh
+	if firstErr != nil {
+		return firstErr
+	}
+	return secondErr
 }
 
 func resolveWaylandOutput(cfg pcConfig) (string, error) {

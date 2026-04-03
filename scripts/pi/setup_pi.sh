@@ -41,6 +41,7 @@ apt-get update
 BASE_PACKAGES=(
   ffmpeg \
   mpv \
+  util-linux \
   network-manager \
   wireguard \
   wireguard-tools
