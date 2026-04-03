@@ -1,0 +1,16 @@
+[Unit]
+Description=PiHub HDMI Kiosk Viewer
+After=graphical.target pihub-pi.service
+Wants=pihub-pi.service
+
+[Service]
+Type=simple
+User=pi
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/home/pi/.Xauthority
+ExecStart=/usr/bin/chromium-browser --kiosk --app=http://127.0.0.1:8080/viewer --disable-session-crashed-bubble --noerrdialogs
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical.target

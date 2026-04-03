@@ -1,0 +1,16 @@
+[Unit]
+Description=PiHub Raspberry Pi Control Service
+After=network-online.target NetworkManager.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/pihub
+EnvironmentFile=-/etc/default/pihub-pi
+ExecStart=/usr/local/bin/pihub-pi $PIHUB_PI_FLAGS
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

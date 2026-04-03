@@ -1,0 +1,128 @@
+# PiHub
+
+PiHubは、PCとRaspberry PiをLANケーブルで直結するだけで、PC画面をPiのHDMIへ表示し、同時にWebページでも視聴できる構成を目標にしたプロジェクトです。
+
+## 構成
+
+- PC側アプリ `cmd/pihub-pc`
+  - X11/Wayland(Hyprland)画面を低遅延でキャプチャ
+  - ffmpeg tee出力でPiへ2系統送信
+    - HDMI表示用UDP: `5000`
+    - Web視聴用UDP: `5001`
+- Pi側アプリ `cmd/pihub-pi`
+  - HDMI表示: `ffplay` で全画面再生
+  - Web視聴: `ffmpeg` でMJPEGをHTTP配信 (`8090`)
+  - 設定UI: `8080`
+  - Wi-Fiスキャン/接続API
+  - Miracast起動/停止API
+- 自動起動
+  - Pi: `pihub-pi.service` + `pihub-kiosk.service`
+  - PC: `pihub-pc.service` (user service)
+
+## 要件との対応
+
+- 仮想モニター追加と画面キャプチャ
+  - `scripts/pc/add_virtual_monitor.sh`
+  - `pihub-pc --ensure-virtual-screen`
+- Pi HDMI出力
+  - `ffplay` を自動起動して受信映像を全画面表示
+- Webページ視聴
+  - Piの `http://<pi-ip>:8080/viewer`
+- 初回LAN接続で設定UI
+  - `setup_pi.sh` が `nmcli` の shared mode で `eth0=192.168.50.1/24`
+  - PCをLAN直結するとDHCP取得で `http://192.168.50.1:8080` へアクセス可能
+- Wi-Fi自動接続
+  - UIから `nmcli` で保存接続を作成し、以後自動再接続
+- VPNプラグアンドプレイ
+  - WireGuardセットアップスクリプト同梱
+
+## インストール
+
+### 1) Raspberry Pi側
+
+```bash
+cd PiHub
+sudo bash scripts/pi/setup_pi.sh
+```
+
+実行後:
+
+- 設定UI: `http://192.168.50.1:8080/`
+- ビューア: `http://192.168.50.1:8080/viewer`
+
+### 2) PC側
+
+```bash
+cd PiHub
+bash scripts/pc/setup_pc.sh
+```
+
+`setup_pc.sh` は自動判定します。
+
+- X11: `--capture-backend x11`
+- Wayland/Hyprland: `--capture-backend wayland` (内部で `wf-recorder` を利用)
+
+Hyprlandで手動起動する場合の例:
+
+```bash
+~/.local/bin/pihub-pc --capture-backend wayland --wayland-display wayland-0 --width 1920 --height 1080 --fps 30 --target-host 192.168.50.1
+```
+
+必要に応じて仮想モニター:
+
+```bash
+bash scripts/pc/add_virtual_monitor.sh HDMI-1 1920 1080 60
+```
+
+注: 仮想モニター設定はX11専用です。Wayland/Hyprlandでは利用しません。
+
+## Miracast
+
+`miraclecast` がインストールされている場合、設定UIから以下を実行可能です。
+
+- Miracast開始
+- Miracast停止
+
+注: チップセットやドライバ依存が強いため、環境によっては追加調整が必要です。
+
+## VPN (WireGuard)
+
+Pi側:
+
+```bash
+sudo bash scripts/pi/setup_vpn.sh
+```
+
+PC側:
+
+```bash
+sudo bash scripts/pc/setup_vpn_client.sh <PI_PUBLIC_KEY> 192.168.50.1 10.44.0.2/24 wg0
+```
+
+## 動作確認
+
+Pi:
+
+```bash
+systemctl status pihub-pi.service
+systemctl status pihub-kiosk.service
+```
+
+PC:
+
+```bash
+systemctl --user status pihub-pc.service
+```
+
+API疎通:
+
+```bash
+curl http://192.168.50.1:8080/api/status
+curl http://192.168.50.1:8080/api/wifi/scan
+```
+
+## チューニング
+
+- 低遅延化: `pihub-pc` の `--fps` を下げる、`--preset` を `ultrafast` 維持
+- 帯域削減: `--width` と `--height` を下げる
+- 画質改善: `--preset` を `veryfast` に変更 (CPU使用率増)

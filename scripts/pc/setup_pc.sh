@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+if ! command -v go >/dev/null 2>&1; then
+  echo "Go is required. Install Go 1.22+ first."
+  exit 1
+fi
+
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "ffmpeg is required. Install ffmpeg first."
+  exit 1
+fi
+
+SESSION_TYPE="${XDG_SESSION_TYPE:-}"
+if [[ "${SESSION_TYPE}" == "wayland" || -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+  if ! command -v wf-recorder >/dev/null 2>&1; then
+    echo "wf-recorder is required on Wayland/Hyprland."
+    echo "Install example (Arch): sudo pacman -S wf-recorder"
+    echo "Install example (Ubuntu): sudo apt install wf-recorder"
+    exit 1
+  fi
+fi
+
+echo "[1/4] Build PC sender"
+cd "${ROOT_DIR}"
+go build -o "${HOME}/.local/bin/pihub-pc" ./cmd/pihub-pc
+chmod +x "${HOME}/.local/bin/pihub-pc"
+
+echo "[2/4] Create config"
+mkdir -p "${HOME}/.config/pihub"
+if [[ "${SESSION_TYPE}" == "wayland" || -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+  WAYLAND_DISPLAY_NAME="${WAYLAND_DISPLAY:-wayland-0}"
+  cat >"${HOME}/.config/pihub/pihub-pc.env" <<EOF
+PIHUB_PC_FLAGS="--capture-backend wayland --wayland-display ${WAYLAND_DISPLAY_NAME} --width 1920 --height 1080 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001"
+EOF
+else
+  cat >"${HOME}/.config/pihub/pihub-pc.env" <<'EOF'
+PIHUB_PC_FLAGS="--capture-backend x11 --display :0.0 --width 1920 --height 1080 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001"
+EOF
+fi
+
+echo "[3/4] Install user service"
+mkdir -p "${HOME}/.config/systemd/user"
+install -m 0644 "${ROOT_DIR}/deploy/systemd/pihub-pc.service" "${HOME}/.config/systemd/user/pihub-pc.service"
+
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR || true
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  dbus-update-activation-environment --systemd DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR || true
+fi
+
+systemctl --user daemon-reload
+systemctl --user enable pihub-pc.service
+systemctl --user restart pihub-pc.service
+
+echo "[4/4] Completed"
+cat <<'EOF'
+PC setup complete.
+- sender status: systemctl --user status pihub-pc.service
+- LAN接続先Pi: 192.168.50.1 (デフォルト)
+- Wayland/Hyprlandでは wf-recorder を利用して配信します
+EOF

@@ -1,0 +1,14 @@
+[Unit]
+Description=PiHub PC Sender Service
+After=graphical-session.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/pihub/pihub-pc.env
+ExecStart=%h/.local/bin/pihub-pc $PIHUB_PC_FLAGS
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
