@@ -4,6 +4,10 @@
         "/^bash -n scripts/pi/setup_pi\\.sh$/": {
             "approve": true,
             "matchCommandLine": true
+        },
+        "/^cd '/home/rinta/ドキュメント/github/PiHub' && bash -n scripts/pi/setup_pi\\.sh$/": {
+            "approve": true,
+            "matchCommandLine": true
         }
     }
 }

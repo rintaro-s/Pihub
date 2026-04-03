@@ -40,7 +40,6 @@ echo "[1/7] Install required packages"
 apt-get update
 BASE_PACKAGES=(
   ffmpeg \
-  chromium \
   mpv \
   network-manager \
   wireguard \
@@ -77,7 +76,6 @@ nmcli connection up pihub-eth0 || true
 
 echo "[5/7] Install service files"
 install -m 0644 "${ROOT_DIR}/deploy/systemd/pihub-pi.service" /etc/systemd/system/pihub-pi.service
-install -m 0644 "${ROOT_DIR}/deploy/systemd/pihub-kiosk.service" /etc/systemd/system/pihub-kiosk.service
 
 echo 'PIHUB_PI_FLAGS="--listen-port 8080 --hdmi-in-port 5000 --web-in-port 5001 --web-stream-port 8090 --auto-start-stream=true --auto-start-miracast=false"' >/etc/default/pihub-pi
 
@@ -85,12 +83,11 @@ echo "[6/7] Enable services"
 systemctl daemon-reload
 systemctl enable pihub-pi.service
 systemctl restart pihub-pi.service
-systemctl enable pihub-kiosk.service || true
 
 echo "[7/7] Print next steps"
 cat <<'EOF'
 Pi setup complete.
 - PCからLANで接続すると、PC側がDHCPでIP取得し、Piは 192.168.50.1 で応答します。
 - 初回設定UI: http://192.168.50.1:8080/
-- HDMI表示は kiosk service が有効な環境で自動表示されます。
+- HDMI表示は pihub-pi.service が直接担当します。
 EOF

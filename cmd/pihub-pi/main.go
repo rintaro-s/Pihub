@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,7 +43,7 @@ func (p *managedProcess) start(name string, command string, args ...string) erro
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cmd != nil && p.cmd.Process != nil {
-		return fmt.Errorf("%s is already running", p.name)
+		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, command, args...)
@@ -88,11 +89,213 @@ func (p *managedProcess) running() bool {
 	return p.cmd != nil && p.cmd.Process != nil
 }
 
+type mjpegHub struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	frame   []byte
+	version uint64
+	ready   bool
+}
+
+func newMJPEGHub() *mjpegHub {
+	hub := &mjpegHub{}
+	hub.cond = sync.NewCond(&hub.mu)
+	return hub
+}
+
+func (h *mjpegHub) publish(frame []byte) {
+	if len(frame) == 0 {
+		return
+	}
+	h.mu.Lock()
+	h.frame = append(h.frame[:0], frame...)
+	h.version++
+	h.ready = true
+	h.cond.Broadcast()
+	h.mu.Unlock()
+}
+
+func (h *mjpegHub) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/stream.mjpg" {
+		http.NotFound(w, r)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming not supported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+
+	go func() {
+		<-r.Context().Done()
+		h.mu.Lock()
+		h.cond.Broadcast()
+		h.mu.Unlock()
+	}()
+
+	lastVersion := uint64(0)
+	for {
+		h.mu.Lock()
+		for (!h.ready || h.version == lastVersion) && r.Context().Err() == nil {
+			h.cond.Wait()
+		}
+		if r.Context().Err() != nil {
+			h.mu.Unlock()
+			return
+		}
+		frame := append([]byte(nil), h.frame...)
+		lastVersion = h.version
+		h.mu.Unlock()
+
+		if len(frame) == 0 {
+			continue
+		}
+		if _, err := fmt.Fprintf(w, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(frame)); err != nil {
+			return
+		}
+		if _, err := w.Write(frame); err != nil {
+			return
+		}
+		if _, err := w.Write([]byte("\r\n")); err != nil {
+			return
+		}
+		flusher.Flush()
+	}
+}
+
+type mjpegRelay struct {
+	mu     sync.Mutex
+	name   string
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	hub    *mjpegHub
+}
+
+func (r *mjpegRelay) start(input string, width, fps int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cmd != nil && r.cmd.Process != nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	args := []string{
+		"-hide_banner",
+		"-loglevel", "warning",
+		"-fflags", "nobuffer",
+		"-flags", "low_delay",
+		"-i", input,
+		"-an",
+		"-vf", fmt.Sprintf("scale=%d:-2,fps=%d", width, fps),
+		"-f", "image2pipe",
+		"-vcodec", "mjpeg",
+		"pipe:1",
+	}
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return err
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return err
+	}
+	r.name = "web-relay"
+	r.cmd = cmd
+	r.cancel = cancel
+	hub := r.hub
+	go func() {
+		if hub != nil {
+			if err := pumpMJPEGFrames(stdout, hub); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("web relay frame pump exited: %v", err)
+			}
+		}
+	}()
+	go func() {
+		err := cmd.Wait()
+		if err != nil {
+			log.Printf("web-relay exited: %v", err)
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.cmd = nil
+		r.cancel = nil
+		r.name = ""
+	}()
+	return nil
+}
+
+func (r *mjpegRelay) stop() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cancel == nil {
+		return nil
+	}
+	r.cancel()
+	r.cancel = nil
+	r.cmd = nil
+	r.name = ""
+	return nil
+}
+
+func (r *mjpegRelay) running() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cmd != nil && r.cmd.Process != nil
+}
+
+func pumpMJPEGFrames(reader io.Reader, hub *mjpegHub) error {
+	buffer := make([]byte, 0, 128*1024)
+	temp := make([]byte, 32*1024)
+	startMarker := []byte{0xff, 0xd8}
+	endMarker := []byte{0xff, 0xd9}
+
+	for {
+		n, err := reader.Read(temp)
+		if n > 0 {
+			buffer = append(buffer, temp[:n]...)
+			for {
+				start := bytes.Index(buffer, startMarker)
+				if start < 0 {
+					if len(buffer) > 2*1024*1024 {
+						buffer = buffer[:0]
+					}
+					break
+				}
+				if start > 0 {
+					buffer = buffer[start:]
+				}
+				end := bytes.Index(buffer[2:], endMarker)
+				if end < 0 {
+					break
+				}
+				frame := append([]byte(nil), buffer[:end+4]...)
+				hub.publish(frame)
+				buffer = buffer[end+4:]
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
 type server struct {
-	cfg      piConfig
-	hdmi     managedProcess
-	webRelay managedProcess
-	miracast managedProcess
+	cfg          piConfig
+	hdmi         managedProcess
+	webRelay     mjpegRelay
+	streamHub    *mjpegHub
+	miracast     managedProcess
+	streamServer *http.Server
 }
 
 type wifiNetwork struct {
@@ -122,7 +325,9 @@ func main() {
 		log.Fatalf("failed to create web root: %v", err)
 	}
 
-	s := &server{cfg: cfg}
+	s := &server{cfg: cfg, streamHub: newMJPEGHub()}
+	s.webRelay.hub = s.streamHub
+	s.startStreamServer()
 	if cfg.AutoStartStream {
 		if err := s.startStream(); err != nil {
 			log.Printf("stream auto-start failed: %v", err)
@@ -160,6 +365,9 @@ func main() {
 		_ = s.stopMiracast()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
+		if s.streamServer != nil {
+			_ = s.streamServer.Shutdown(shutdownCtx)
+		}
 		_ = httpServer.Shutdown(shutdownCtx)
 	}()
 
@@ -172,24 +380,9 @@ func main() {
 func (s *server) startStream() error {
 	hdmiInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.HDMIInPort)
 	webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.WebInPort)
-	webURL := fmt.Sprintf("http://0.0.0.0:%d/stream.mjpg", s.cfg.WebStreamPort)
 
 	webErr := error(nil)
-	if err := s.webRelay.start(
-		"web-relay",
-		"ffmpeg",
-		"-hide_banner",
-		"-loglevel", "warning",
-		"-fflags", "nobuffer",
-		"-flags", "low_delay",
-		"-i", webInput,
-		"-an",
-		"-vf", "scale=1280:-2,fps=20",
-		"-q:v", "7",
-		"-f", "mpjpeg",
-		"-listen", "1",
-		webURL,
-	); err != nil {
+	if err := s.webRelay.start(webInput, 1280, 20); err != nil {
 		webErr = fmt.Errorf("start web relay: %w", err)
 	}
 	hdmiErr := s.startHdmiPlayer(hdmiInput)
@@ -205,6 +398,29 @@ func (s *server) startStream() error {
 		return nil
 	}
 	return nil
+}
+
+func (s *server) startStreamServer() {
+	if s.streamServer != nil {
+		return
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/stream.mjpg", s.handleMJPEGStream)
+	s.streamServer = &http.Server{
+		Addr:              fmt.Sprintf("%s:%d", s.cfg.ListenAddr, s.cfg.WebStreamPort),
+		Handler:           logMiddleware(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Printf("PiHub MJPEG stream listening on %s", s.streamServer.Addr)
+		if err := s.streamServer.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("stream server failed: %v", err)
+		}
+	}()
+}
+
+func (s *server) handleMJPEGStream(w http.ResponseWriter, r *http.Request) {
+	s.streamHub.serveHTTP(w, r)
 }
 
 func (s *server) startHdmiPlayer(input string) error {
@@ -245,7 +461,7 @@ func (s *server) startCommandWithEnv(name string, command string, extraEnv []str
 	s.hdmi.mu.Lock()
 	defer s.hdmi.mu.Unlock()
 	if s.hdmi.cmd != nil && s.hdmi.cmd.Process != nil {
-		return fmt.Errorf("%s is already running", s.hdmi.name)
+		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, command, args...)
