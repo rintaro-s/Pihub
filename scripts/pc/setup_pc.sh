@@ -55,11 +55,11 @@ mkdir -p "${HOME}/.config/pihub"
 if [[ "${SESSION_TYPE}" == "wayland" || -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
   WAYLAND_DISPLAY_NAME="${WAYLAND_DISPLAY:-wayland-0}"
   cat >"${HOME}/.config/pihub/pihub-pc.env" <<EOF
-PIHUB_PC_FLAGS="--capture-backend wayland --wayland-display ${WAYLAND_DISPLAY_NAME} --width 1920 --height 1080 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001 --fallback-testsrc=true"
+PIHUB_PC_FLAGS="--capture-backend wayland --wayland-display ${WAYLAND_DISPLAY_NAME} --width 1280 --height 720 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001 --fallback-testsrc=true"
 EOF
 else
   cat >"${HOME}/.config/pihub/pihub-pc.env" <<'EOF'
-PIHUB_PC_FLAGS="--capture-backend x11 --display :0.0 --width 1920 --height 1080 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001 --fallback-testsrc=true"
+PIHUB_PC_FLAGS="--capture-backend x11 --display :0.0 --width 1280 --height 720 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001 --fallback-testsrc=true"
 EOF
 fi
 

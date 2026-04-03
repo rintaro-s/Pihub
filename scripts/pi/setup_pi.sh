@@ -77,7 +77,7 @@ nmcli connection up pihub-eth0 || true
 echo "[5/7] Install service files"
 install -m 0644 "${ROOT_DIR}/deploy/systemd/pihub-pi.service" /etc/systemd/system/pihub-pi.service
 
-echo 'PIHUB_PI_FLAGS="--listen-port 8080 --hdmi-in-port 5000 --web-in-port 5001 --web-stream-port 8090 --auto-start-stream=true --auto-start-miracast=false"' >/etc/default/pihub-pi
+echo 'PIHUB_PI_FLAGS="--listen-port 8080 --hdmi-in-port 5000 --web-in-port 5001 --web-stream-port 8090 --auto-start-stream=true --auto-start-miracast=false --web-preview-width 960 --web-preview-fps 10"' >/etc/default/pihub-pi
 
 echo "[6/7] Enable services"
 systemctl daemon-reload

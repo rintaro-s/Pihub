@@ -22,7 +22,11 @@ exec ffmpeg \
   -c:v libx264 \
   -preset ultrafast \
   -tune zerolatency \
+  -bf 0 \
+  -x264-params "bframes=0:scenecut=0:rc-lookahead=0" \
   -pix_fmt yuv420p \
   -g "$((FPS*2))" \
   -keyint_min "$((FPS*2))" \
-  -f tee "[f=mpegts]udp://${TARGET_HOST}:5000?pkt_size=1316|[f=mpegts]udp://${TARGET_HOST}:5001?pkt_size=1316"
+  -muxdelay 0 \
+  -muxpreload 0 \
+  -f tee "[f=mpegts]udp://${TARGET_HOST}:5000?pkt_size=1316&fifo_size=200000&buffer_size=262144|[f=mpegts]udp://${TARGET_HOST}:5001?pkt_size=1316&fifo_size=200000&buffer_size=262144"

@@ -37,8 +37,8 @@ type pcConfig struct {
 func main() {
 	cfg := pcConfig{}
 	flag.StringVar(&cfg.Display, "display", ":0.0", "X11 display (example: :0.0)")
-	flag.IntVar(&cfg.Width, "width", 1920, "capture width")
-	flag.IntVar(&cfg.Height, "height", 1080, "capture height")
+	flag.IntVar(&cfg.Width, "width", 1280, "capture width")
+	flag.IntVar(&cfg.Height, "height", 720, "capture height")
 	flag.IntVar(&cfg.FPS, "fps", 30, "capture fps")
 	flag.StringVar(&cfg.CaptureBackend, "capture-backend", "auto", "capture backend: auto|x11|wayland")
 	flag.StringVar(&cfg.WaylandDisplay, "wayland-display", envOrDefault("WAYLAND_DISPLAY", "wayland-0"), "Wayland display name (example: wayland-0)")
@@ -49,7 +49,7 @@ func main() {
 	flag.StringVar(&cfg.VideoCodec, "codec", "libx264", "ffmpeg video codec")
 	flag.StringVar(&cfg.Preset, "preset", "ultrafast", "ffmpeg encode preset")
 	flag.BoolVar(&cfg.FallbackTestsrc, "fallback-testsrc", true, "when capture fails, temporarily send a test pattern")
-	flag.IntVar(&cfg.FallbackSeconds, "fallback-seconds", 15, "test pattern duration in seconds after capture failure")
+	flag.IntVar(&cfg.FallbackSeconds, "fallback-seconds", 5, "test pattern duration in seconds after capture failure")
 	flag.BoolVar(&cfg.EnsureVirtualScreen, "ensure-virtual-screen", false, "try to add a virtual monitor via xrandr")
 	flag.StringVar(&cfg.VirtualOutput, "virtual-output", "HDMI-1", "xrandr output name for virtual mode")
 	flag.Parse()
@@ -101,8 +101,8 @@ func runFFmpeg(ctx context.Context, cfg pcConfig, backend string) error {
 func runX11FFmpeg(ctx context.Context, cfg pcConfig) error {
 	res := strconv.Itoa(cfg.Width) + "x" + strconv.Itoa(cfg.Height)
 	gop := strconv.Itoa(cfg.FPS * 2)
-	hdmiURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.HDMIPort)
-	webURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.WebPort)
+	hdmiURL := udpOutURL(cfg.TargetHost, cfg.HDMIPort)
+	webURL := udpOutURL(cfg.TargetHost, cfg.WebPort)
 
 	args := []string{
 		"-hide_banner",
@@ -118,9 +118,13 @@ func runX11FFmpeg(ctx context.Context, cfg pcConfig) error {
 		"-c:v", cfg.VideoCodec,
 		"-preset", cfg.Preset,
 		"-tune", "zerolatency",
+		"-bf", "0",
+		"-x264-params", "bframes=0:scenecut=0:rc-lookahead=0:sync-lookahead=0",
 		"-pix_fmt", "yuv420p",
 		"-g", gop,
 		"-keyint_min", gop,
+		"-muxdelay", "0",
+		"-muxpreload", "0",
 		"-f", "tee",
 		fmt.Sprintf("[f=mpegts]%s|[f=mpegts]%s", hdmiURL, webURL),
 	}
@@ -140,8 +144,8 @@ func runWaylandPipeline(ctx context.Context, cfg pcConfig) error {
 		return err
 	}
 	log.Printf("wayland capture output=%s display=%s", outputName, cfg.WaylandDisplay)
-	hdmiURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.HDMIPort)
-	webURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.WebPort)
+	hdmiURL := udpOutURL(cfg.TargetHost, cfg.HDMIPort)
+	webURL := udpOutURL(cfg.TargetHost, cfg.WebPort)
 	gop := strconv.Itoa(cfg.FPS * 2)
 
 	pipeCtx, cancel := context.WithCancel(ctx)
@@ -156,6 +160,9 @@ func runWaylandPipeline(ctx context.Context, cfg pcConfig) error {
 		"--framerate", strconv.Itoa(cfg.FPS),
 		"-p", "preset="+cfg.Preset,
 		"-p", "tune=zerolatency",
+		"-p", "bframes=0",
+		"-p", "scenecut=0",
+		"-p", "rc-lookahead=0",
 		"-p", "keyint="+gop,
 	)
 	wfCmd.Stderr = os.Stderr
@@ -175,6 +182,8 @@ func runWaylandPipeline(ctx context.Context, cfg pcConfig) error {
 		"-map", "0:v:0",
 		"-an",
 		"-c:v", "copy",
+		"-muxdelay", "0",
+		"-muxpreload", "0",
 		"-f", "tee",
 		fmt.Sprintf("[f=mpegts]%s|[f=mpegts]%s", hdmiURL, webURL),
 	)
@@ -208,8 +217,8 @@ func runWaylandPipeline(ctx context.Context, cfg pcConfig) error {
 func runFallbackTestsrc(ctx context.Context, cfg pcConfig) error {
 	gop := strconv.Itoa(cfg.FPS * 2)
 	res := strconv.Itoa(cfg.Width) + "x" + strconv.Itoa(cfg.Height)
-	hdmiURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.HDMIPort)
-	webURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.WebPort)
+	hdmiURL := udpOutURL(cfg.TargetHost, cfg.HDMIPort)
+	webURL := udpOutURL(cfg.TargetHost, cfg.WebPort)
 	duration := strconv.Itoa(cfg.FallbackSeconds)
 
 	cmd := exec.CommandContext(ctx, "ffmpeg",
@@ -223,10 +232,14 @@ func runFallbackTestsrc(ctx context.Context, cfg pcConfig) error {
 		"-c:v", "libx264",
 		"-preset", "ultrafast",
 		"-tune", "zerolatency",
+		"-bf", "0",
+		"-x264-params", "bframes=0:scenecut=0:rc-lookahead=0:sync-lookahead=0",
 		"-pix_fmt", "yuv420p",
 		"-g", gop,
 		"-keyint_min", gop,
 		"-t", duration,
+		"-muxdelay", "0",
+		"-muxpreload", "0",
 		"-f", "tee",
 		fmt.Sprintf("[f=mpegts]%s|[f=mpegts]%s", hdmiURL, webURL),
 	)
@@ -290,6 +303,10 @@ func envOrDefault(key, fallback string) string {
 		return fallback
 	}
 	return v
+}
+
+func udpOutURL(host string, port int) string {
+	return fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=65536&buffer_size=131072&overrun_nonfatal=1", host, port)
 }
 
 func ensureVirtualScreen(output string, width, height int) error {

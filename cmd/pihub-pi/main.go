@@ -31,6 +31,8 @@ type piConfig struct {
 	HDMIInPort        int
 	WebInPort         int
 	WebStreamPort     int
+	WebPreviewWidth   int
+	WebPreviewFPS     int
 	WebRoot           string
 	AutoStartStream   bool
 	AutoStartMiracast bool
@@ -231,8 +233,10 @@ func (r *mjpegRelay) start(input string, width, fps int) error {
 	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-hide_banner",
 		"-loglevel", "warning",
-		"-fflags", "nobuffer",
+		"-fflags", "nobuffer+discardcorrupt",
 		"-flags", "low_delay",
+		"-analyzeduration", "0",
+		"-probesize", "32",
 		"-i", input,
 		"-an",
 		"-vf", fmt.Sprintf("scale=%d:-2,fps=%d", width, fps),
@@ -365,10 +369,19 @@ func main() {
 	flag.IntVar(&cfg.HDMIInPort, "hdmi-in-port", 5000, "UDP ingest port for HDMI")
 	flag.IntVar(&cfg.WebInPort, "web-in-port", 5001, "UDP ingest port for web relay")
 	flag.IntVar(&cfg.WebStreamPort, "web-stream-port", 8090, "HTTP MJPEG stream port")
+	flag.IntVar(&cfg.WebPreviewWidth, "web-preview-width", 960, "web preview width")
+	flag.IntVar(&cfg.WebPreviewFPS, "web-preview-fps", 10, "web preview fps")
 	flag.StringVar(&cfg.WebRoot, "web-root", "/var/lib/pihub", "working dir for runtime artifacts")
 	flag.BoolVar(&cfg.AutoStartStream, "auto-start-stream", true, "start HDMI/web relay on boot")
 	flag.BoolVar(&cfg.AutoStartMiracast, "auto-start-miracast", false, "start miracast service on boot")
 	flag.Parse()
+
+	if cfg.WebPreviewWidth <= 0 {
+		cfg.WebPreviewWidth = 960
+	}
+	if cfg.WebPreviewFPS <= 0 {
+		cfg.WebPreviewFPS = 10
+	}
 
 	if err := os.MkdirAll(cfg.WebRoot, 0o755); err != nil {
 		log.Fatalf("failed to create web root: %v", err)
@@ -430,10 +443,10 @@ func main() {
 
 func (s *server) startStream() error {
 	s.setStreamWanted(true)
-	hdmiInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.HDMIInPort)
-	webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.WebInPort)
+	hdmiInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=65536&buffer_size=262144&overrun_nonfatal=1", s.cfg.HDMIInPort)
+	webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=65536&buffer_size=262144&overrun_nonfatal=1", s.cfg.WebInPort)
 
-	webErr := s.webRelay.start(webInput, 1280, 20)
+	webErr := s.webRelay.start(webInput, s.cfg.WebPreviewWidth, s.cfg.WebPreviewFPS)
 	hdmiErr := s.startHdmiPlayer(hdmiInput)
 
 	if hdmiErr != nil && webErr != nil {
@@ -491,6 +504,12 @@ func (s *server) startHdmiPlayer(input string) error {
 		},
 			"--no-terminal",
 			"--msg-level=all=info",
+			"--cache=no",
+			"--demuxer-readahead-secs=0",
+			"--demuxer-max-bytes=1MiB",
+			"--demuxer-max-back-bytes=64KiB",
+			"--video-sync=display-desync",
+			"--framedrop=vo",
 			"--fs",
 			"--vo=drm",
 			"--hwdec=no",
@@ -507,8 +526,11 @@ func (s *server) startHdmiPlayer(input string) error {
 		},
 			"-hide_banner",
 			"-loglevel", "warning",
-			"-fflags", "nobuffer",
+			"-fflags", "nobuffer+discardcorrupt",
 			"-flags", "low_delay",
+			"-analyzeduration", "0",
+			"-probesize", "32",
+			"-sync", "video",
 			"-framedrop",
 			"-fs",
 			input,
@@ -555,13 +577,13 @@ func (s *server) startStreamSupervisor(ctx context.Context) {
 					continue
 				}
 				if !s.webRelay.running() {
-					webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.WebInPort)
-					if err := s.webRelay.start(webInput, 1280, 20); err != nil {
+					webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=65536&buffer_size=262144&overrun_nonfatal=1", s.cfg.WebInPort)
+					if err := s.webRelay.start(webInput, s.cfg.WebPreviewWidth, s.cfg.WebPreviewFPS); err != nil {
 						log.Printf("stream supervisor: web relay restart failed: %v", err)
 					}
 				}
 				if !s.hdmi.running() {
-					hdmiInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.HDMIInPort)
+					hdmiInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=65536&buffer_size=262144&overrun_nonfatal=1", s.cfg.HDMIInPort)
 					if err := s.startHdmiPlayer(hdmiInput); err != nil {
 						log.Printf("stream supervisor: hdmi player restart failed: %v", err)
 					}
