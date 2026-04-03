@@ -29,6 +29,7 @@ PiHubは、PCとRaspberry PiをLANケーブルで直結するだけで、PC画�
   - `pihub-pi.service` はCLI環境のままDRM/KMS前提で動作します
 - Web視聴
   - `http://<pi-ip>:8090/stream.mjpg` を直接配信
+  - 単発確認用: `http://<pi-ip>:8090/snapshot.jpg`
 - Webページ視聴
   - Piの `http://<pi-ip>:8080/viewer`
 - 初回LAN接続で設定UI
@@ -122,7 +123,10 @@ API疎通:
 ```bash
 curl http://192.168.50.1:8080/api/status
 curl http://192.168.50.1:8080/api/wifi/scan
+curl -o /tmp/pihub-snapshot.jpg http://192.168.50.1:8090/snapshot.jpg
 ```
+
+`stream.mjpg` は永続的なMJPEG接続なので、`curl` では止まりません。単発確認には `snapshot.jpg` を使ってください。
 
 ## チューニング
 
