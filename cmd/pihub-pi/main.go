@@ -343,6 +343,8 @@ type server struct {
 	streamHub    *mjpegHub
 	streamServer *http.Server
 	miracast     managedProcess
+	streamMu     sync.Mutex
+	streamWanted bool
 }
 
 type wifiNetwork struct {
@@ -372,9 +374,13 @@ func main() {
 		log.Fatalf("failed to create web root: %v", err)
 	}
 
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
 	srv := &server{cfg: cfg, streamHub: newMJPEGHub()}
 	srv.webRelay.hub = srv.streamHub
 	srv.startStreamServer()
+	srv.startStreamSupervisor(ctx)
 
 	if cfg.AutoStartStream {
 		if err := srv.startStream(); err != nil {
@@ -404,9 +410,6 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
 	go func() {
 		<-ctx.Done()
 		_ = srv.stopStream()
@@ -426,6 +429,7 @@ func main() {
 }
 
 func (s *server) startStream() error {
+	s.setStreamWanted(true)
 	hdmiInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.HDMIInPort)
 	webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.WebInPort)
 
@@ -515,6 +519,7 @@ func (s *server) startHdmiPlayer(input string) error {
 }
 
 func (s *server) stopStream() error {
+	s.setStreamWanted(false)
 	var firstErr error
 	if err := s.hdmi.stop(); err != nil && firstErr == nil {
 		firstErr = err
@@ -523,6 +528,47 @@ func (s *server) stopStream() error {
 		firstErr = err
 	}
 	return firstErr
+}
+
+func (s *server) setStreamWanted(wanted bool) {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	s.streamWanted = wanted
+}
+
+func (s *server) isStreamWanted() bool {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	return s.streamWanted
+}
+
+func (s *server) startStreamSupervisor(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if !s.isStreamWanted() {
+					continue
+				}
+				if !s.webRelay.running() {
+					webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.WebInPort)
+					if err := s.webRelay.start(webInput, 1280, 20); err != nil {
+						log.Printf("stream supervisor: web relay restart failed: %v", err)
+					}
+				}
+				if !s.hdmi.running() {
+					hdmiInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.HDMIInPort)
+					if err := s.startHdmiPlayer(hdmiInput); err != nil {
+						log.Printf("stream supervisor: hdmi player restart failed: %v", err)
+					}
+				}
+			}
+		}
+	}()
 }
 
 func (s *server) startMiracast() error {

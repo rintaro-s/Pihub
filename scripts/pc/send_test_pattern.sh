@@ -17,6 +17,7 @@ exec ffmpeg \
   -loglevel warning \
   -re \
   -f lavfi -i "testsrc2=size=${WIDTH}x${HEIGHT}:rate=${FPS}" \
+  -map 0:v:0 \
   -an \
   -c:v libx264 \
   -preset ultrafast \

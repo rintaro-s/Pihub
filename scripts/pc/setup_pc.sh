@@ -4,6 +4,25 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
+if [[ "${EUID}" -eq 0 ]]; then
+  if [[ -n "${SUDO_USER:-}" ]]; then
+    TARGET_USER="${SUDO_USER}"
+    TARGET_UID="$(id -u "${TARGET_USER}")"
+    TARGET_HOME="$(getent passwd "${TARGET_USER}" | cut -d: -f6)"
+    echo "This script is user-scope. Re-running as ${TARGET_USER}."
+    exec sudo -u "${TARGET_USER}" -H env \
+      HOME="${TARGET_HOME}" \
+      XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" \
+      XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-}" \
+      WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+      HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-}" \
+      DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+      bash "${SCRIPT_DIR}/setup_pc.sh"
+  fi
+  echo "Do not run setup_pc.sh as root. Run as your desktop user."
+  exit 1
+fi
+
 if ! command -v go >/dev/null 2>&1; then
   echo "Go is required. Install Go 1.22+ first."
   exit 1
@@ -48,14 +67,22 @@ echo "[3/4] Install user service"
 mkdir -p "${HOME}/.config/systemd/user"
 install -m 0644 "${ROOT_DIR}/deploy/systemd/pihub-pc.service" "${HOME}/.config/systemd/user/pihub-pc.service"
 
-systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR || true
-if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-  dbus-update-activation-environment --systemd DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR || true
-fi
+if systemctl --user show-environment >/dev/null 2>&1; then
+  systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR || true
+  if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --systemd DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR || true
+  fi
 
-systemctl --user daemon-reload
-systemctl --user enable pihub-pc.service
-systemctl --user restart pihub-pc.service
+  systemctl --user daemon-reload
+  systemctl --user enable pihub-pc.service
+  systemctl --user restart pihub-pc.service
+else
+  echo "[WARN] systemctl --user is not available in this shell."
+  echo "Run these after logging into your desktop session:"
+  echo "  systemctl --user daemon-reload"
+  echo "  systemctl --user enable pihub-pc.service"
+  echo "  systemctl --user restart pihub-pc.service"
+fi
 
 echo "[4/4] Completed"
 cat <<'EOF'

@@ -58,6 +58,7 @@ sudo bash scripts/pi/setup_pi.sh
 
 ```bash
 cd PiHub
+# sudo を付けずに実行
 bash scripts/pc/setup_pc.sh
 ```
 
