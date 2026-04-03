@@ -10,8 +10,8 @@ PiHubは、PCとRaspberry PiをLANケーブルで直結するだけで、PC画�
     - HDMI表示用UDP: `5000`
     - Web視聴用UDP: `5001`
 - Pi側アプリ `cmd/pihub-pi`
-  - HDMI表示: `ffplay` で全画面再生
-  - Web視聴: `ffmpeg` でMJPEGをHTTP配信 (`8090`)
+  - HDMI表示: `mpv` 優先、`ffplay` フォールバックでPiのHDMIへ直接全画面再生
+  - Web視聴: HDMI出力とは別に `ffmpeg` でMJPEGをHTTP配信 (`8090`)
   - 設定UI: `8080`
   - Wi-Fiスキャン/接続API
   - Miracast起動/停止API
@@ -25,7 +25,7 @@ PiHubは、PCとRaspberry PiをLANケーブルで直結するだけで、PC画�
   - `scripts/pc/add_virtual_monitor.sh`
   - `pihub-pc --ensure-virtual-screen`
 - Pi HDMI出力
-  - `ffplay` を自動起動して受信映像を全画面表示
+  - `mpv` / `ffplay` で受信映像をPiのHDMIへ直接全画面表示
 - Webページ視聴
   - Piの `http://<pi-ip>:8080/viewer`
 - 初回LAN接続で設定UI

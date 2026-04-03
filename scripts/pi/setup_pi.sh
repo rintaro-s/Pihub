@@ -9,19 +9,60 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
+find_go_bin() {
+  local candidate
+
+  candidate="$(command -v go 2>/dev/null || true)"
+  if [[ -n "${candidate}" ]]; then
+    echo "${candidate}"
+    return
+  fi
+
+  for candidate in /usr/local/go/bin/go /usr/bin/go /bin/go; do
+    if [[ -x "${candidate}" ]]; then
+      echo "${candidate}"
+      return
+    fi
+  done
+
+  if [[ -n "${SUDO_USER:-}" ]]; then
+    candidate="$(sudo -u "${SUDO_USER}" sh -lc 'command -v go 2>/dev/null || true' 2>/dev/null || true)"
+    if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+      echo "${candidate}"
+      return
+    fi
+  fi
+
+  echo ""
+}
+
 echo "[1/7] Install required packages"
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y \
+BASE_PACKAGES=(
   ffmpeg \
-  chromium-browser \
+  chromium \
+  mpv \
   network-manager \
   wireguard \
-  wireguard-tools \
-  miraclecast
+  wireguard-tools
+)
+
+DEBIAN_FRONTEND=noninteractive apt-get install -y "${BASE_PACKAGES[@]}"
+
+if DEBIAN_FRONTEND=noninteractive apt-get install -y --dry-run miraclecast >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get install -y miraclecast
+else
+  echo "[WARN] miraclecast package not found. Miracast will be disabled unless manually installed."
+fi
 
 echo "[2/7] Build PiHub binary"
 cd "${ROOT_DIR}"
-/usr/bin/env go build -o /usr/local/bin/pihub-pi ./cmd/pihub-pi
+GO_BIN="$(find_go_bin)"
+if [[ -z "${GO_BIN}" ]]; then
+  echo "go compiler not found. Install Go or export PATH so sudo can see it."
+  exit 1
+fi
+"${GO_BIN}" build -o /usr/local/bin/pihub-pi ./cmd/pihub-pi
 chmod +x /usr/local/bin/pihub-pi
 
 echo "[3/7] Create runtime dirs"

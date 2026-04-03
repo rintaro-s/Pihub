@@ -174,20 +174,7 @@ func (s *server) startStream() error {
 	webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=1000000&overrun_nonfatal=1", s.cfg.WebInPort)
 	webURL := fmt.Sprintf("http://0.0.0.0:%d/stream.mjpg", s.cfg.WebStreamPort)
 
-	if err := s.hdmi.start(
-		"hdmi-player",
-		"ffplay",
-		"-hide_banner",
-		"-loglevel", "warning",
-		"-fflags", "nobuffer",
-		"-flags", "low_delay",
-		"-framedrop",
-		"-fs",
-		hdmiInput,
-	); err != nil {
-		return fmt.Errorf("start hdmi player: %w", err)
-	}
-
+	webErr := error(nil)
 	if err := s.webRelay.start(
 		"web-relay",
 		"ffmpeg",
@@ -203,9 +190,86 @@ func (s *server) startStream() error {
 		"-listen", "1",
 		webURL,
 	); err != nil {
-		_ = s.hdmi.stop()
-		return fmt.Errorf("start web relay: %w", err)
+		webErr = fmt.Errorf("start web relay: %w", err)
 	}
+	hdmiErr := s.startHdmiPlayer(hdmiInput)
+	if hdmiErr != nil && webErr != nil {
+		return fmt.Errorf("hdmi: %v; web: %v", hdmiErr, webErr)
+	}
+	if hdmiErr != nil {
+		log.Printf("hdmi playback failed, keeping web relay running: %v", hdmiErr)
+		return nil
+	}
+	if webErr != nil {
+		log.Printf("web relay failed, keeping hdmi playback running: %v", webErr)
+		return nil
+	}
+	return nil
+}
+
+func (s *server) startHdmiPlayer(input string) error {
+	if _, err := exec.LookPath("mpv"); err == nil {
+		return s.hdmi.start(
+			"hdmi-player",
+			"mpv",
+			"--no-terminal",
+			"--really-quiet",
+			"--fs",
+			"--vo=gpu",
+			"--gpu-context=drm",
+			"--hwdec=auto-safe",
+			"--profile=low-latency",
+			input,
+		)
+	}
+
+	if ffplayPath, err := exec.LookPath("ffplay"); err == nil {
+		return s.startCommandWithEnv(
+			"hdmi-player",
+			ffplayPath,
+			[]string{"SDL_VIDEODRIVER=kmsdrm", "SDL_AUDIODRIVER=dummy"},
+			"-hide_banner",
+			"-loglevel", "warning",
+			"-fflags", "nobuffer",
+			"-flags", "low_delay",
+			"-framedrop",
+			"-fs",
+			input,
+		)
+	}
+
+	return fmt.Errorf("neither mpv nor ffplay was found")
+}
+
+func (s *server) startCommandWithEnv(name string, command string, extraEnv []string, args ...string) error {
+	s.hdmi.mu.Lock()
+	defer s.hdmi.mu.Unlock()
+	if s.hdmi.cmd != nil && s.hdmi.cmd.Process != nil {
+		return fmt.Errorf("%s is already running", s.hdmi.name)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, command, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = append(os.Environ(), extraEnv...)
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return err
+	}
+	s.hdmi.name = name
+	s.hdmi.cmd = cmd
+	s.hdmi.cancel = cancel
+	go func() {
+		err := cmd.Wait()
+		if err != nil {
+			log.Printf("%s exited: %v", name, err)
+		}
+		s.hdmi.mu.Lock()
+		defer s.hdmi.mu.Unlock()
+		s.hdmi.cmd = nil
+		s.hdmi.cancel = nil
+		s.hdmi.name = ""
+	}()
 	return nil
 }
 
@@ -402,6 +466,8 @@ img { width: 100vw; height: calc(100vh - 52px); object-fit: contain; background:
 func (s *server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"time":             time.Now().Format(time.RFC3339),
+		"hdmi_running":     s.hdmi.running(),
+		"web_relay_running": s.webRelay.running(),
 		"stream_running":   s.hdmi.running() && s.webRelay.running(),
 		"miracast_running": s.miracast.running(),
 		"wifi_connected":   wifiConnected(),

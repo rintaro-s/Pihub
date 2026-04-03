@@ -8,7 +8,7 @@ Type=simple
 User=pi
 Environment=DISPLAY=:0
 Environment=XAUTHORITY=/home/pi/.Xauthority
-ExecStart=/usr/bin/chromium-browser --kiosk --app=http://127.0.0.1:8080/viewer --disable-session-crashed-bubble --noerrdialogs
+ExecStart=/bin/bash -lc 'BROWSER="$(command -v chromium || command -v chromium-browser)"; if [[ -z "$BROWSER" ]]; then echo "chromium browser not found" >&2; exit 1; fi; exec "$BROWSER" --kiosk --app=http://127.0.0.1:8080/viewer --disable-session-crashed-bubble --noerrdialogs'
 Restart=always
 RestartSec=3
 
