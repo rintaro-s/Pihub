@@ -5,8 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=XDG_RUNTIME_DIR=%t
 EnvironmentFile=-%h/.config/pihub/pihub-pc.env
-ExecStart=%h/.local/bin/pihub-pc $PIHUB_PC_FLAGS
+ExecStart=%h/.local/bin/pihub-pc-launch
 Restart=always
 RestartSec=2
 

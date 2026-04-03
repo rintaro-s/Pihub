@@ -95,6 +95,7 @@ Pi側:
 
 ```bash
 sudo bash scripts/pi/setup_vpn.sh
+journalctl --user -u pihub-pc -e
 ```
 
 PC側:
@@ -127,6 +128,47 @@ curl -o /tmp/pihub-snapshot.jpg http://192.168.50.1:8090/snapshot.jpg
 ```
 
 `stream.mjpg` は永続的なMJPEG接続なので、`curl` では止まりません。単発確認には `snapshot.jpg` を使ってください。
+
+### 確実な切り分け手順 (推奨)
+
+1) まずキャプチャを使わず、PCからテスト映像を送ります。
+
+```bash
+bash scripts/pc/send_test_pattern.sh 192.168.50.1 30 1280 720
+```
+
+2) Pi側で以下を確認します。
+
+```bash
+curl http://192.168.50.1:8080/api/status
+curl -o /tmp/pihub-snapshot.jpg http://192.168.50.1:8090/snapshot.jpg
+```
+
+3) `api/status` の `real_frames` が増えるなら、Pi受信系は正常でPCキャプチャ側の問題です。
+
+### 受信確認の基準
+
+`/api/status` の次の項目を確認します。
+
+- `has_live_frame`: `true` ならPCから実フレーム受信済み
+- `real_frames`: 0より大きければ受信中
+- `hdmi_running`: `true` ならPi側プレイヤー起動中
+- `web_relay_running`: `true` ならWeb中継起動中
+
+### トラブル時ログ
+
+Pi側:
+
+```bash
+journalctl -u pihub-pi -e
+```
+
+PC側:
+
+```bash
+systemctl --user status pihub-pc.service
+journalctl --user -u pihub-pc -e
+```
 
 ## チューニング
 

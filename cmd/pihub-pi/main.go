@@ -109,6 +109,8 @@ type mjpegHub struct {
 	placeholder []byte
 	version     uint64
 	lastAt      time.Time
+	realFrames  uint64
+	realBytes   uint64
 }
 
 func newMJPEGHub() *mjpegHub {
@@ -117,7 +119,7 @@ func newMJPEGHub() *mjpegHub {
 	hub.placeholder = createPlaceholderJPEG(1280, 720)
 	hub.frame = append([]byte(nil), hub.placeholder...)
 	hub.version = 1
-	hub.lastAt = time.Now()
+	hub.lastAt = time.Time{}
 	return hub
 }
 
@@ -129,6 +131,8 @@ func (h *mjpegHub) publish(frame []byte) {
 	h.frame = append(h.frame[:0], frame...)
 	h.version++
 	h.lastAt = time.Now()
+	h.realFrames++
+	h.realBytes += uint64(len(frame))
 	h.cond.Broadcast()
 	h.mu.Unlock()
 }
@@ -146,6 +150,13 @@ func (h *mjpegHub) lastFrameAt() time.Time {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.lastAt
+}
+
+func (h *mjpegHub) liveStats() (bool, uint64, uint64, time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	hasReal := h.realFrames > 0
+	return hasReal, h.realFrames, h.realBytes, h.lastAt
 }
 
 func (h *mjpegHub) serveHTTP(w http.ResponseWriter, r *http.Request) {
@@ -475,7 +486,7 @@ func (s *server) startHdmiPlayer(input string) error {
 			"SDL_AUDIODRIVER=dummy",
 		},
 			"--no-terminal",
-			"--really-quiet",
+			"--msg-level=all=info",
 			"--fs",
 			"--vo=drm",
 			"--hwdec=no",
@@ -623,6 +634,7 @@ setInterval(refreshStatus, 3000);
 
 func (s *server) handleViewer(w http.ResponseWriter, r *http.Request) {
 	httpAddress := fmt.Sprintf("http://%s:%d/stream.mjpg", detectPrimaryIP(), s.cfg.WebStreamPort)
+	snapshotAddress := fmt.Sprintf("http://%s:%d/snapshot.jpg", detectPrimaryIP(), s.cfg.WebStreamPort)
 	page := fmt.Sprintf(`<!doctype html>
 <html lang="ja">
 <head>
@@ -636,23 +648,51 @@ img { width:100vw; height:calc(100vh - 52px); object-fit:contain; background:#00
 </style>
 </head>
 <body>
-<header>PiHub Viewer - %s</header>
-<img src="%s" alt="PiHub stream" />
+<header id="title">PiHub Viewer - %s</header>
+<img id="live" src="%s" alt="PiHub stream" />
+<script>
+const streamURL = %q;
+const snapshotURL = %q;
+const live = document.getElementById('live');
+const title = document.getElementById('title');
+let loaded = false;
+live.onload = () => { loaded = true; title.textContent = 'PiHub Viewer - LIVE'; };
+live.onerror = () => {
+	title.textContent = 'PiHub Viewer - SNAPSHOT (stream error)';
+	live.src = snapshotURL + '?t=' + Date.now();
+	setInterval(() => { live.src = snapshotURL + '?t=' + Date.now(); }, 1000);
+};
+setTimeout(() => {
+	if (!loaded) {
+		title.textContent = 'PiHub Viewer - SNAPSHOT (no live frame yet)';
+		live.src = snapshotURL + '?t=' + Date.now();
+		setInterval(() => { live.src = snapshotURL + '?t=' + Date.now(); }, 1000);
+	}
+}, 3000);
+</script>
 </body>
-</html>`, html.EscapeString(httpAddress), html.EscapeString(httpAddress))
+</html>`, html.EscapeString(httpAddress), html.EscapeString(httpAddress), httpAddress, snapshotAddress)
 	io.WriteString(w, page)
 }
 
 func (s *server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	hasReal, realFrames, realBytes, lastFrameAt := s.streamHub.liveStats()
+	lastFrameText := ""
+	if !lastFrameAt.IsZero() {
+		lastFrameText = lastFrameAt.Format(time.RFC3339)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"time":              time.Now().Format(time.RFC3339),
 		"hdmi_running":      s.hdmi.running(),
-		"web_relay_running":  s.webRelay.running(),
+		"web_relay_running": s.webRelay.running(),
 		"stream_running":    s.hdmi.running() && s.webRelay.running(),
 		"miracast_running":  s.miracast.running(),
 		"wifi_connected":    wifiConnected(),
 		"ips":               listIPs(),
-		"last_frame_at":     s.streamHub.lastFrameAt().Format(time.RFC3339),
+		"has_live_frame":    hasReal,
+		"real_frames":       realFrames,
+		"real_bytes":        realBytes,
+		"last_frame_at":     lastFrameText,
 		"viewer_url":        fmt.Sprintf("http://%s:%d/viewer", detectPrimaryIP(), s.cfg.ListenPort),
 		"snapshot_url":      fmt.Sprintf("http://%s:%d/snapshot.jpg", detectPrimaryIP(), s.cfg.WebStreamPort),
 	})

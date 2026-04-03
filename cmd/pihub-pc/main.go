@@ -28,6 +28,8 @@ type pcConfig struct {
 	WebPort             int
 	VideoCodec          string
 	Preset              string
+	FallbackTestsrc     bool
+	FallbackSeconds     int
 	EnsureVirtualScreen bool
 	VirtualOutput       string
 }
@@ -46,6 +48,8 @@ func main() {
 	flag.IntVar(&cfg.WebPort, "web-port", 5001, "Raspberry Pi web relay ingest port")
 	flag.StringVar(&cfg.VideoCodec, "codec", "libx264", "ffmpeg video codec")
 	flag.StringVar(&cfg.Preset, "preset", "ultrafast", "ffmpeg encode preset")
+	flag.BoolVar(&cfg.FallbackTestsrc, "fallback-testsrc", true, "when capture fails, temporarily send a test pattern")
+	flag.IntVar(&cfg.FallbackSeconds, "fallback-seconds", 15, "test pattern duration in seconds after capture failure")
 	flag.BoolVar(&cfg.EnsureVirtualScreen, "ensure-virtual-screen", false, "try to add a virtual monitor via xrandr")
 	flag.StringVar(&cfg.VirtualOutput, "virtual-output", "HDMI-1", "xrandr output name for virtual mode")
 	flag.Parse()
@@ -71,6 +75,10 @@ func main() {
 	log.Printf("starting sender (%s): %dx%d@%dfps -> %s (HDMI:%d Web:%d)", backend, cfg.Width, cfg.Height, cfg.FPS, cfg.TargetHost, cfg.HDMIPort, cfg.WebPort)
 	for {
 		err := runFFmpeg(ctx, cfg, backend)
+		if err != nil && cfg.FallbackTestsrc {
+			log.Printf("capture failed, sending fallback test pattern for %ds: %v", cfg.FallbackSeconds, err)
+			_ = runFallbackTestsrc(ctx, cfg)
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -130,6 +138,7 @@ func runWaylandPipeline(ctx context.Context, cfg pcConfig) error {
 	if err != nil {
 		return err
 	}
+	log.Printf("wayland capture output=%s display=%s", outputName, cfg.WaylandDisplay)
 	hdmiURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.HDMIPort)
 	webURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.WebPort)
 	gop := strconv.Itoa(cfg.FPS * 2)
@@ -192,6 +201,35 @@ func runWaylandPipeline(ctx context.Context, cfg pcConfig) error {
 		return firstErr
 	}
 	return secondErr
+}
+
+func runFallbackTestsrc(ctx context.Context, cfg pcConfig) error {
+	gop := strconv.Itoa(cfg.FPS * 2)
+	res := strconv.Itoa(cfg.Width) + "x" + strconv.Itoa(cfg.Height)
+	hdmiURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.HDMIPort)
+	webURL := fmt.Sprintf("udp://%s:%d?pkt_size=1316&fifo_size=500000&overrun_nonfatal=1", cfg.TargetHost, cfg.WebPort)
+	duration := strconv.Itoa(cfg.FallbackSeconds)
+
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner",
+		"-loglevel", "warning",
+		"-re",
+		"-f", "lavfi",
+		"-i", "testsrc2=size="+res+":rate="+strconv.Itoa(cfg.FPS),
+		"-an",
+		"-c:v", "libx264",
+		"-preset", "ultrafast",
+		"-tune", "zerolatency",
+		"-pix_fmt", "yuv420p",
+		"-g", gop,
+		"-keyint_min", gop,
+		"-t", duration,
+		"-f", "tee",
+		fmt.Sprintf("[f=mpegts]%s|[f=mpegts]%s", hdmiURL, webURL),
+	)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
 }
 
 func resolveWaylandOutput(cfg pcConfig) (string, error) {
