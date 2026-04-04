@@ -12,6 +12,7 @@ import os
 import signal
 import sys
 import uuid
+from pathlib import Path
 
 import gi
 
@@ -35,6 +36,8 @@ CURSOR_MODE_EMBEDDED = 2
 
 SOURCE_TYPES_DEFAULT = SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW | SOURCE_TYPE_VIRTUAL
 SOURCE_TYPES_NO_VIRTUAL = SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW
+PERSIST_MODE_UNTIL_REVOKED = 2
+RESTORE_TOKEN_PATH = Path.home() / ".config" / "pihub" / "portal_restore_token"
 
 
 def source_type_name(source_type: int) -> str:
@@ -49,6 +52,25 @@ def source_type_name(source_type: int) -> str:
 
 class PortalError(RuntimeError):
     pass
+
+
+def load_restore_token() -> str:
+    try:
+        token = RESTORE_TOKEN_PATH.read_text(encoding="utf-8").strip()
+        return token
+    except Exception:
+        return ""
+
+
+def save_restore_token(token: str) -> None:
+    token = (token or "").strip()
+    if not token:
+        return
+    try:
+        RESTORE_TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+        RESTORE_TOKEN_PATH.write_text(token + "\n", encoding="utf-8")
+    except Exception:
+        pass
 
 
 def make_token(prefix: str) -> str:
@@ -151,18 +173,21 @@ def create_session(conn: Gio.DBusConnection) -> str:
     return session_handle
 
 
-def select_sources(conn: Gio.DBusConnection, session_handle: str, source_types: int) -> None:
+def select_sources(conn: Gio.DBusConnection, session_handle: str, source_types: int, restore_token: str = "") -> None:
     handle_token = make_token("select_")
     opts = {
         "handle_token": GLib.Variant("s", handle_token),
         "types": GLib.Variant("u", source_types),
         "multiple": GLib.Variant("b", False),
         "cursor_mode": GLib.Variant("u", CURSOR_MODE_EMBEDDED),
+        "persist_mode": GLib.Variant("u", PERSIST_MODE_UNTIL_REVOKED),
     }
+    if restore_token:
+        opts["restore_token"] = GLib.Variant("s", restore_token)
     _ = call_request(conn, "SelectSources", GLib.Variant("(oa{sv})", (session_handle, opts)), handle_token)
 
 
-def start_session(conn: Gio.DBusConnection, session_handle: str) -> tuple[int, int, tuple[int, int]]:
+def start_session(conn: Gio.DBusConnection, session_handle: str) -> tuple[int, int, tuple[int, int], str]:
     handle_token = make_token("start_")
     opts = {"handle_token": GLib.Variant("s", handle_token)}
     data = call_request(conn, "Start", GLib.Variant("(osa{sv})", (session_handle, "", opts)), handle_token)
@@ -183,7 +208,8 @@ def start_session(conn: Gio.DBusConnection, session_handle: str) -> tuple[int, i
     size = props.get("size", (0, 0))
     width = int(size[0]) if isinstance(size, (tuple, list)) and len(size) >= 1 else 0
     height = int(size[1]) if isinstance(size, (tuple, list)) and len(size) >= 2 else 0
-    return node_id, source_type, (width, height)
+    new_restore_token = str(data.get("restore_token") or "").strip()
+    return node_id, source_type, (width, height), new_restore_token
 
 
 def open_pipewire_fd(conn: Gio.DBusConnection, session_handle: str) -> int:
@@ -226,21 +252,25 @@ def close_session(conn: Gio.DBusConnection, session_handle: str) -> None:
 
 def run_gstreamer(pw_fd: int, node_id: int, host: str, hdmi_port: int, web_port: int, width: int, height: int, fps: int) -> int:
     Gst.init(None)
-    gop = max(10, fps * 2)
+    gop = max(10, fps)
+    bitrate_kbps = max(1200, min(6000, (width * height * fps) // 9000))
     pipeline_desc = (
         f"pipewiresrc name=pwsrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time=1000 "
-        "! queue "
+        "! queue max-size-buffers=1 leaky=0 "
         "! identity name=frameprobe signal-handoffs=true silent=true "
         "! videoconvert "
         "! videoscale "
         "! videorate "
         f"! video/x-raw,format=I420,framerate={fps}/1,width={width},height={height} "
-        "! x264enc tune=zerolatency speed-preset=ultrafast "
+        f"! x264enc tune=zerolatency speed-preset=veryfast pass=cbr bitrate={bitrate_kbps} cabac=false sliced-threads=true "
+        "byte-stream=true aud=true option-string=repeat-headers=1:scenecut=0:rc-lookahead=0:sync-lookahead=0 "
         f"key-int-max={gop} bframes=0 "
-        "! h264parse config-interval=1 "
+        "! h264parse config-interval=-1 "
+        "! video/x-h264,profile=baseline,stream-format=byte-stream,alignment=au "
+        "! mpegtsmux alignment=7 "
         "! tee name=t "
-        f"t. ! queue ! mpegtsmux ! udpsink host={host} port={hdmi_port} sync=false async=false "
-        f"t. ! queue ! mpegtsmux ! udpsink host={host} port={web_port} sync=false async=false"
+        f"t. ! queue max-size-buffers=1000 max-size-time=500000000 ! udpsink host={host} port={hdmi_port} sync=false async=false "
+        f"t. ! queue max-size-buffers=1000 max-size-time=500000000 ! udpsink host={host} port={web_port} sync=false async=false"
     )
 
     pipeline = Gst.parse_launch(pipeline_desc)
@@ -331,14 +361,17 @@ def main() -> int:
     session_handle = ""
     pw_fd = -1
     try:
+        restore_token = load_restore_token()
         print("portal: creating screencast session", file=sys.stderr)
         session_handle = create_session(conn)
         print("portal: session created", file=sys.stderr)
         print("portal: selecting source options", file=sys.stderr)
-        select_sources(conn, session_handle, SOURCE_TYPES_DEFAULT)
+        select_sources(conn, session_handle, SOURCE_TYPES_DEFAULT, restore_token)
         print("portal: waiting for screen-share dialog", file=sys.stderr)
-        node_id, source_type, source_size = start_session(conn, session_handle)
+        node_id, source_type, source_size, restore_token_new = start_session(conn, session_handle)
         print("portal: share accepted", file=sys.stderr)
+        if restore_token_new:
+            save_restore_token(restore_token_new)
         print(
             f"portal: selected source_type={source_type_name(source_type)} size={source_size[0]}x{source_size[1]}",
             file=sys.stderr,
@@ -351,10 +384,12 @@ def main() -> int:
             close_session(conn, session_handle)
             session_handle = create_session(conn)
             print("portal: retry session created", file=sys.stderr)
-            select_sources(conn, session_handle, SOURCE_TYPES_NO_VIRTUAL)
+            select_sources(conn, session_handle, SOURCE_TYPES_NO_VIRTUAL, restore_token)
             print("portal: waiting for screen-share dialog (retry)", file=sys.stderr)
-            node_id, source_type, source_size = start_session(conn, session_handle)
+            node_id, source_type, source_size, restore_token_new = start_session(conn, session_handle)
             print("portal: share accepted (retry)", file=sys.stderr)
+            if restore_token_new:
+                save_restore_token(restore_token_new)
             print(
                 f"portal: selected source_type={source_type_name(source_type)} size={source_size[0]}x{source_size[1]}",
                 file=sys.stderr,
