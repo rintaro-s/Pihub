@@ -27,6 +27,7 @@ type pcConfig struct {
 	WaylandEnsureVirtualOutput bool
 	WaylandRemoveVirtualOutput bool
 	WaylandVirtualRefresh      int
+	WaylandVirtualGap          int
 	TargetHost                 string
 	HDMIPort                   int
 	WebPort                    int
@@ -36,6 +37,15 @@ type pcConfig struct {
 	FallbackSeconds            int
 	EnsureVirtualScreen        bool
 	VirtualOutput              string
+}
+
+type hyprMonitor struct {
+	Name    string `json:"name"`
+	Focused bool   `json:"focused"`
+	X       int    `json:"x"`
+	Y       int    `json:"y"`
+	Width   int    `json:"width"`
+	Height  int    `json:"height"`
 }
 
 func main() {
@@ -50,6 +60,7 @@ func main() {
 	flag.BoolVar(&cfg.WaylandEnsureVirtualOutput, "wayland-ensure-virtual-output", false, "create and use a Hyprland headless virtual output when using Wayland")
 	flag.BoolVar(&cfg.WaylandRemoveVirtualOutput, "wayland-remove-virtual-output", true, "remove auto-created Hyprland virtual output when sender stops")
 	flag.IntVar(&cfg.WaylandVirtualRefresh, "wayland-virtual-refresh", 60, "refresh rate for auto-created Hyprland virtual output")
+	flag.IntVar(&cfg.WaylandVirtualGap, "wayland-virtual-gap", 64, "pixel gap when auto-placing a Hyprland virtual output")
 	flag.StringVar(&cfg.TargetHost, "target-host", "192.168.50.1", "Raspberry Pi IP")
 	flag.IntVar(&cfg.HDMIPort, "hdmi-port", 5000, "Raspberry Pi HDMI ingest port")
 	flag.IntVar(&cfg.WebPort, "web-port", 5001, "Raspberry Pi web relay ingest port")
@@ -58,11 +69,14 @@ func main() {
 	flag.BoolVar(&cfg.FallbackTestsrc, "fallback-testsrc", true, "when capture fails, temporarily send a test pattern")
 	flag.IntVar(&cfg.FallbackSeconds, "fallback-seconds", 5, "test pattern duration in seconds after capture failure")
 	flag.BoolVar(&cfg.EnsureVirtualScreen, "ensure-virtual-screen", false, "try to add a virtual monitor via xrandr")
-	flag.StringVar(&cfg.VirtualOutput, "virtual-output", "HDMI-1", "xrandr output name for virtual mode")
+	flag.StringVar(&cfg.VirtualOutput, "virtual-output", "PIHUB-VIRTUAL", "xrandr monitor name for virtual mode")
 	flag.Parse()
 
 	if cfg.WaylandVirtualRefresh <= 0 {
 		cfg.WaylandVirtualRefresh = 60
+	}
+	if cfg.WaylandVirtualGap < 0 {
+		cfg.WaylandVirtualGap = 64
 	}
 
 	if cfg.EnsureVirtualScreen {
@@ -82,6 +96,19 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	cleanupVirtualOutput := func() {}
+	if backend == "wayland" && cfg.WaylandEnsureVirtualOutput && strings.TrimSpace(cfg.WaylandOutput) == "" {
+		name, cleanup, err := ensureHyprlandVirtualOutput(cfg)
+		if err != nil {
+			log.Fatalf("failed to create Hyprland virtual output: %v", err)
+		}
+		cfg.WaylandOutput = name
+		cfg.WaylandEnsureVirtualOutput = false
+		cleanupVirtualOutput = cleanup
+		log.Printf("using persistent Hyprland virtual output: %s", name)
+	}
+	defer cleanupVirtualOutput()
 
 	log.Printf("starting sender (%s): %dx%d@%dfps -> %s (HDMI:%d Web:%d)", backend, cfg.Width, cfg.Height, cfg.FPS, cfg.TargetHost, cfg.HDMIPort, cfg.WebPort)
 	for {
@@ -275,10 +302,6 @@ func resolveWaylandOutput(cfg pcConfig) (string, func(), error) {
 	}
 
 	if _, err := exec.LookPath("hyprctl"); err == nil {
-		type hyprMonitor struct {
-			Name    string `json:"name"`
-			Focused bool   `json:"focused"`
-		}
 		out, err := runHyprctl(cfg, "-j", "monitors")
 		if err == nil {
 			var monitors []hyprMonitor
@@ -302,10 +325,11 @@ func ensureHyprlandVirtualOutput(cfg pcConfig) (string, func(), error) {
 		return "", func() {}, fmt.Errorf("hyprctl is required for --wayland-ensure-virtual-output")
 	}
 
-	beforeNames, err := listHyprMonitorNames(cfg)
+	beforeMonitors, err := listHyprMonitors(cfg)
 	if err != nil {
 		return "", func() {}, err
 	}
+	beforeNames := monitorNames(beforeMonitors)
 
 	if _, err := runHyprctl(cfg, "output", "create", "headless"); err != nil {
 		return "", func() {}, fmt.Errorf("failed to create Hyprland headless output: %w", err)
@@ -315,8 +339,9 @@ func ensureHyprlandVirtualOutput(cfg pcConfig) (string, func(), error) {
 	createdByThisProcess := false
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		nowNames, listErr := listHyprMonitorNames(cfg)
+		nowMonitors, listErr := listHyprMonitors(cfg)
 		if listErr == nil {
+			nowNames := monitorNames(nowMonitors)
 			candidate := findNewHeadlessMonitor(beforeNames, nowNames)
 			if candidate != "" {
 				createdName = candidate
@@ -336,7 +361,8 @@ func ensureHyprlandVirtualOutput(cfg pcConfig) (string, func(), error) {
 		return "", func() {}, fmt.Errorf("headless output created but monitor name could not be resolved")
 	}
 
-	modeRule := fmt.Sprintf("%s,%dx%d@%d,0x0,1", createdName, cfg.Width, cfg.Height, cfg.WaylandVirtualRefresh)
+	x, y := suggestVirtualPlacement(beforeMonitors, cfg.WaylandVirtualGap)
+	modeRule := fmt.Sprintf("%s,%dx%d@%d,%dx%d,1", createdName, cfg.Width, cfg.Height, cfg.WaylandVirtualRefresh, x, y)
 	if _, err := runHyprctl(cfg, "keyword", "monitor", modeRule); err != nil {
 		return "", func() {}, fmt.Errorf("failed to configure Hyprland virtual output %s: %w", createdName, err)
 	}
@@ -356,20 +382,19 @@ func ensureHyprlandVirtualOutput(cfg pcConfig) (string, func(), error) {
 	return createdName, cleanup, nil
 }
 
-func listHyprMonitorNames(cfg pcConfig) ([]string, error) {
+func listHyprMonitors(cfg pcConfig) ([]hyprMonitor, error) {
 	out, err := runHyprctl(cfg, "-j", "monitors")
 	if err != nil {
 		return nil, err
-	}
-
-	type hyprMonitor struct {
-		Name string `json:"name"`
 	}
 	var monitors []hyprMonitor
 	if err := json.Unmarshal(out, &monitors); err != nil {
 		return nil, fmt.Errorf("failed to parse hyprctl monitors json: %w", err)
 	}
+	return monitors, nil
+}
 
+func monitorNames(monitors []hyprMonitor) []string {
 	names := make([]string, 0, len(monitors))
 	for _, m := range monitors {
 		name := strings.TrimSpace(m.Name)
@@ -377,7 +402,36 @@ func listHyprMonitorNames(cfg pcConfig) ([]string, error) {
 			names = append(names, name)
 		}
 	}
-	return names, nil
+	return names
+}
+
+func suggestVirtualPlacement(monitors []hyprMonitor, gap int) (int, int) {
+	if gap < 0 {
+		gap = 0
+	}
+	right := 0
+	top := 0
+	hasAny := false
+	for _, m := range monitors {
+		if strings.TrimSpace(m.Name) == "" {
+			continue
+		}
+		if m.Width <= 0 || m.Height <= 0 {
+			continue
+		}
+		edge := m.X + m.Width
+		if !hasAny || edge > right {
+			right = edge
+		}
+		if !hasAny || m.Y < top {
+			top = m.Y
+		}
+		hasAny = true
+	}
+	if !hasAny {
+		return 0, 0
+	}
+	return right + gap, top
 }
 
 func findNewHeadlessMonitor(beforeNames, nowNames []string) string {
@@ -452,25 +506,62 @@ func udpOutURL(host string, port int) string {
 }
 
 func ensureVirtualScreen(output string, width, height int) error {
-	modeName := fmt.Sprintf("%dx%d_60.00", width, height)
-	cvtOut, err := exec.Command("cvt", strconv.Itoa(width), strconv.Itoa(height), "60").Output()
+	if width <= 0 || height <= 0 {
+		return fmt.Errorf("invalid virtual size: %dx%d", width, height)
+	}
+	if strings.TrimSpace(output) == "" {
+		output = "PIHUB-VIRTUAL"
+	}
+	out, err := exec.Command("xrandr", "--query").CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("cvt failed: %w", err)
+		return fmt.Errorf("xrandr --query failed: %s", strings.TrimSpace(string(out)))
 	}
-	lines := strings.Split(string(cvtOut), "\n")
-	if len(lines) < 2 {
-		return fmt.Errorf("unexpected cvt output")
+	currentW, currentH, err := parseXrandrCurrentSize(string(out))
+	if err != nil {
+		return err
 	}
-	parts := strings.Fields(lines[1])
-	if len(parts) < 3 {
-		return fmt.Errorf("cannot parse cvt modeline")
+	newW := currentW + width
+	if err := exec.Command("xrandr", "--fb", fmt.Sprintf("%dx%d", newW, currentH)).Run(); err != nil {
+		return fmt.Errorf("xrandr --fb failed: %w", err)
 	}
-	newModeArgs := append([]string{"--newmode", modeName}, parts[2:]...)
 
-	_ = exec.Command("xrandr", newModeArgs...).Run()
-	_ = exec.Command("xrandr", "--addmode", output, modeName).Run()
-	if err := exec.Command("xrandr", "--output", output, "--mode", modeName).Run(); err != nil {
-		return fmt.Errorf("xrandr --output failed: %w", err)
+	_ = exec.Command("xrandr", "--delmonitor", output).Run()
+	mmW := pxToMM(width)
+	mmH := pxToMM(height)
+	geometry := fmt.Sprintf("%d/%dx%d/%d+%d+0", width, mmW, height, mmH, currentW)
+	if out, err := exec.Command("xrandr", "--setmonitor", output, geometry, "none").CombinedOutput(); err != nil {
+		return fmt.Errorf("xrandr --setmonitor failed: %s", strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func parseXrandrCurrentSize(query string) (int, int, error) {
+	for _, line := range strings.Split(query, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.Contains(line, " current ") || !strings.Contains(line, " x ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		for i := 0; i+3 < len(fields); i++ {
+			if fields[i] == "current" && fields[i+2] == "x" {
+				w, errW := strconv.Atoi(fields[i+1])
+				h, errH := strconv.Atoi(fields[i+3])
+				if errW == nil && errH == nil && w > 0 && h > 0 {
+					return w, h, nil
+				}
+			}
+		}
+	}
+	return 0, 0, fmt.Errorf("could not parse current screen size from xrandr")
+}
+
+func pxToMM(px int) int {
+	if px <= 0 {
+		return 1
+	}
+	mm := int(float64(px) * 25.4 / 96.0)
+	if mm <= 0 {
+		return 1
+	}
+	return mm
 }

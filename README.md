@@ -76,10 +76,10 @@ Hyprlandで手動起動する場合の例:
 必要に応じて仮想モニター:
 
 ```bash
-bash scripts/pc/add_virtual_monitor.sh HDMI-1 1920 1080 60
+bash scripts/pc/add_virtual_monitor.sh PIHUB-VIRTUAL 1920 1080 60
 ```
 
-注: 仮想モニター設定はX11専用です。Wayland/Hyprlandでは利用しません。
+注: 物理出力名 (例: HDMI-1) を指定しないでください。レイアウトを壊さない仮想モニター名 (例: PIHUB-VIRTUAL) を使います。
 
 ## Miracast
 
