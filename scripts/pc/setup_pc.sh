@@ -54,8 +54,12 @@ echo "[2/4] Create config"
 mkdir -p "${HOME}/.config/pihub"
 if [[ "${SESSION_TYPE}" == "wayland" || -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
   WAYLAND_DISPLAY_NAME="${WAYLAND_DISPLAY:-wayland-0}"
+  WAYLAND_EXTRA_FLAGS=""
+  if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" || "${XDG_CURRENT_DESKTOP:-}" == *Hyprland* ]]; then
+    WAYLAND_EXTRA_FLAGS="--wayland-ensure-virtual-output=true --wayland-remove-virtual-output=true --wayland-virtual-refresh 60"
+  fi
   cat >"${HOME}/.config/pihub/pihub-pc.env" <<EOF
-PIHUB_PC_FLAGS="--capture-backend wayland --wayland-display ${WAYLAND_DISPLAY_NAME} --width 1280 --height 720 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001 --fallback-testsrc=true"
+PIHUB_PC_FLAGS="--capture-backend wayland --wayland-display ${WAYLAND_DISPLAY_NAME} --width 1280 --height 720 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001 --fallback-testsrc=true ${WAYLAND_EXTRA_FLAGS}"
 EOF
 else
   cat >"${HOME}/.config/pihub/pihub-pc.env" <<'EOF'

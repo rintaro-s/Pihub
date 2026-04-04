@@ -1,14 +1,15 @@
 package main
 
 import (
-	"encoding/json"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,22 +17,25 @@ import (
 )
 
 type pcConfig struct {
-	Display             string
-	Width               int
-	Height              int
-	FPS                 int
-	CaptureBackend      string
-	WaylandDisplay      string
-	WaylandOutput       string
-	TargetHost          string
-	HDMIPort            int
-	WebPort             int
-	VideoCodec          string
-	Preset              string
-	FallbackTestsrc     bool
-	FallbackSeconds     int
-	EnsureVirtualScreen bool
-	VirtualOutput       string
+	Display                    string
+	Width                      int
+	Height                     int
+	FPS                        int
+	CaptureBackend             string
+	WaylandDisplay             string
+	WaylandOutput              string
+	WaylandEnsureVirtualOutput bool
+	WaylandRemoveVirtualOutput bool
+	WaylandVirtualRefresh      int
+	TargetHost                 string
+	HDMIPort                   int
+	WebPort                    int
+	VideoCodec                 string
+	Preset                     string
+	FallbackTestsrc            bool
+	FallbackSeconds            int
+	EnsureVirtualScreen        bool
+	VirtualOutput              string
 }
 
 func main() {
@@ -43,6 +47,9 @@ func main() {
 	flag.StringVar(&cfg.CaptureBackend, "capture-backend", "auto", "capture backend: auto|x11|wayland")
 	flag.StringVar(&cfg.WaylandDisplay, "wayland-display", envOrDefault("WAYLAND_DISPLAY", "wayland-0"), "Wayland display name (example: wayland-0)")
 	flag.StringVar(&cfg.WaylandOutput, "wayland-output", "", "Wayland output name; empty means auto-detect active Hyprland monitor")
+	flag.BoolVar(&cfg.WaylandEnsureVirtualOutput, "wayland-ensure-virtual-output", false, "create and use a Hyprland headless virtual output when using Wayland")
+	flag.BoolVar(&cfg.WaylandRemoveVirtualOutput, "wayland-remove-virtual-output", true, "remove auto-created Hyprland virtual output when sender stops")
+	flag.IntVar(&cfg.WaylandVirtualRefresh, "wayland-virtual-refresh", 60, "refresh rate for auto-created Hyprland virtual output")
 	flag.StringVar(&cfg.TargetHost, "target-host", "192.168.50.1", "Raspberry Pi IP")
 	flag.IntVar(&cfg.HDMIPort, "hdmi-port", 5000, "Raspberry Pi HDMI ingest port")
 	flag.IntVar(&cfg.WebPort, "web-port", 5001, "Raspberry Pi web relay ingest port")
@@ -53,6 +60,10 @@ func main() {
 	flag.BoolVar(&cfg.EnsureVirtualScreen, "ensure-virtual-screen", false, "try to add a virtual monitor via xrandr")
 	flag.StringVar(&cfg.VirtualOutput, "virtual-output", "HDMI-1", "xrandr output name for virtual mode")
 	flag.Parse()
+
+	if cfg.WaylandVirtualRefresh <= 0 {
+		cfg.WaylandVirtualRefresh = 60
+	}
 
 	if cfg.EnsureVirtualScreen {
 		if resolveCaptureBackend(cfg) == "wayland" {
@@ -139,10 +150,11 @@ func runWaylandPipeline(ctx context.Context, cfg pcConfig) error {
 	if _, err := exec.LookPath("wf-recorder"); err != nil {
 		return fmt.Errorf("wf-recorder not found, install it for Wayland capture")
 	}
-	outputName, err := resolveWaylandOutput(cfg)
+	outputName, cleanupOutput, err := resolveWaylandOutput(cfg)
 	if err != nil {
 		return err
 	}
+	defer cleanupOutput()
 	log.Printf("wayland capture output=%s display=%s", outputName, cfg.WaylandDisplay)
 	hdmiURL := udpOutURL(cfg.TargetHost, cfg.HDMIPort)
 	webURL := udpOutURL(cfg.TargetHost, cfg.WebPort)
@@ -248,31 +260,161 @@ func runFallbackTestsrc(ctx context.Context, cfg pcConfig) error {
 	return cmd.Run()
 }
 
-func resolveWaylandOutput(cfg pcConfig) (string, error) {
+func resolveWaylandOutput(cfg pcConfig) (string, func(), error) {
+	noop := func() {}
 	if strings.TrimSpace(cfg.WaylandOutput) != "" {
-		return strings.TrimSpace(cfg.WaylandOutput), nil
+		return strings.TrimSpace(cfg.WaylandOutput), noop, nil
 	}
+
+	if cfg.WaylandEnsureVirtualOutput {
+		name, cleanup, err := ensureHyprlandVirtualOutput(cfg)
+		if err != nil {
+			return "", noop, err
+		}
+		return name, cleanup, nil
+	}
+
 	if _, err := exec.LookPath("hyprctl"); err == nil {
 		type hyprMonitor struct {
 			Name    string `json:"name"`
 			Focused bool   `json:"focused"`
 		}
-		out, err := exec.Command("hyprctl", "-j", "monitors").Output()
+		out, err := runHyprctl(cfg, "-j", "monitors")
 		if err == nil {
 			var monitors []hyprMonitor
 			if jsonErr := json.Unmarshal(out, &monitors); jsonErr == nil {
 				for _, monitor := range monitors {
 					if monitor.Focused && strings.TrimSpace(monitor.Name) != "" {
-						return monitor.Name, nil
+						return monitor.Name, noop, nil
 					}
 				}
 				if len(monitors) > 0 && strings.TrimSpace(monitors[0].Name) != "" {
-					return monitors[0].Name, nil
+					return monitors[0].Name, noop, nil
 				}
 			}
 		}
 	}
-	return "", fmt.Errorf("wayland output could not be determined; pass --wayland-output explicitly")
+	return "", noop, fmt.Errorf("wayland output could not be determined; pass --wayland-output explicitly")
+}
+
+func ensureHyprlandVirtualOutput(cfg pcConfig) (string, func(), error) {
+	if _, err := exec.LookPath("hyprctl"); err != nil {
+		return "", func() {}, fmt.Errorf("hyprctl is required for --wayland-ensure-virtual-output")
+	}
+
+	beforeNames, err := listHyprMonitorNames(cfg)
+	if err != nil {
+		return "", func() {}, err
+	}
+
+	if _, err := runHyprctl(cfg, "output", "create", "headless"); err != nil {
+		return "", func() {}, fmt.Errorf("failed to create Hyprland headless output: %w", err)
+	}
+
+	createdName := ""
+	createdByThisProcess := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		nowNames, listErr := listHyprMonitorNames(cfg)
+		if listErr == nil {
+			candidate := findNewHeadlessMonitor(beforeNames, nowNames)
+			if candidate != "" {
+				createdName = candidate
+				createdByThisProcess = true
+				break
+			}
+			candidate = latestHeadlessMonitor(nowNames)
+			if candidate != "" {
+				createdName = candidate
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	if strings.TrimSpace(createdName) == "" {
+		return "", func() {}, fmt.Errorf("headless output created but monitor name could not be resolved")
+	}
+
+	modeRule := fmt.Sprintf("%s,%dx%d@%d,0x0,1", createdName, cfg.Width, cfg.Height, cfg.WaylandVirtualRefresh)
+	if _, err := runHyprctl(cfg, "keyword", "monitor", modeRule); err != nil {
+		return "", func() {}, fmt.Errorf("failed to configure Hyprland virtual output %s: %w", createdName, err)
+	}
+
+	cleanup := func() {
+		if !cfg.WaylandRemoveVirtualOutput || !createdByThisProcess {
+			return
+		}
+		if _, err := runHyprctl(cfg, "output", "remove", createdName); err != nil {
+			log.Printf("failed to remove virtual output %s: %v", createdName, err)
+		} else {
+			log.Printf("removed virtual output: %s", createdName)
+		}
+	}
+
+	log.Printf("created Hyprland virtual output: %s", createdName)
+	return createdName, cleanup, nil
+}
+
+func listHyprMonitorNames(cfg pcConfig) ([]string, error) {
+	out, err := runHyprctl(cfg, "-j", "monitors")
+	if err != nil {
+		return nil, err
+	}
+
+	type hyprMonitor struct {
+		Name string `json:"name"`
+	}
+	var monitors []hyprMonitor
+	if err := json.Unmarshal(out, &monitors); err != nil {
+		return nil, fmt.Errorf("failed to parse hyprctl monitors json: %w", err)
+	}
+
+	names := make([]string, 0, len(monitors))
+	for _, m := range monitors {
+		name := strings.TrimSpace(m.Name)
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+func findNewHeadlessMonitor(beforeNames, nowNames []string) string {
+	beforeSet := map[string]bool{}
+	for _, name := range beforeNames {
+		beforeSet[name] = true
+	}
+	for _, name := range nowNames {
+		if strings.HasPrefix(name, "HEADLESS-") && !beforeSet[name] {
+			return name
+		}
+	}
+	return ""
+}
+
+func latestHeadlessMonitor(names []string) string {
+	headless := make([]string, 0)
+	for _, name := range names {
+		if strings.HasPrefix(name, "HEADLESS-") {
+			headless = append(headless, name)
+		}
+	}
+	if len(headless) == 0 {
+		return ""
+	}
+	sort.Strings(headless)
+	return headless[len(headless)-1]
+}
+
+func runHyprctl(cfg pcConfig, args ...string) ([]byte, error) {
+	cmd := exec.Command("hyprctl", args...)
+	cmd.Env = append(os.Environ(), "WAYLAND_DISPLAY="+cfg.WaylandDisplay)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("hyprctl %s failed: %s", strings.Join(args, " "), strings.TrimSpace(string(out)))
+	}
+	return out, nil
 }
 
 func resolveCaptureBackend(cfg pcConfig) string {

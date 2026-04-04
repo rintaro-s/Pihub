@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,10 +40,16 @@ type piConfig struct {
 }
 
 type managedProcess struct {
-	mu     sync.Mutex
-	name   string
-	cmd    *exec.Cmd
-	cancel context.CancelFunc
+	mu        sync.Mutex
+	name      string
+	cmd       *exec.Cmd
+	cancel    context.CancelFunc
+	command   string
+	args      []string
+	lastStart time.Time
+	lastExit  time.Time
+	lastErr   string
+	restarts  uint64
 }
 
 func (p *managedProcess) start(name string, command string, env []string, args ...string) error {
@@ -60,6 +67,8 @@ func (p *managedProcess) start(name string, command string, env []string, args .
 		cmd.Env = append(os.Environ(), env...)
 	}
 	if err := cmd.Start(); err != nil {
+		p.lastErr = err.Error()
+		p.lastExit = time.Now()
 		cancel()
 		return err
 	}
@@ -67,6 +76,11 @@ func (p *managedProcess) start(name string, command string, env []string, args .
 	p.name = name
 	p.cmd = cmd
 	p.cancel = cancel
+	p.command = command
+	p.args = append([]string(nil), args...)
+	p.lastStart = time.Now()
+	p.restarts++
+	p.lastErr = ""
 	go p.wait(name, cmd)
 	return nil
 }
@@ -79,6 +93,10 @@ func (p *managedProcess) wait(name string, cmd *exec.Cmd) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cmd == cmd {
+		p.lastExit = time.Now()
+		if err != nil && !errors.Is(err, context.Canceled) {
+			p.lastErr = err.Error()
+		}
 		p.cmd = nil
 		p.cancel = nil
 		p.name = ""
@@ -87,14 +105,18 @@ func (p *managedProcess) wait(name string, cmd *exec.Cmd) {
 
 func (p *managedProcess) stop() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.cancel == nil {
+		p.mu.Unlock()
 		return nil
 	}
-	p.cancel()
+	cancel := p.cancel
 	p.cancel = nil
 	p.cmd = nil
 	p.name = ""
+	p.lastErr = "stopped by request"
+	p.lastExit = time.Now()
+	p.mu.Unlock()
+	cancel()
 	return nil
 }
 
@@ -102,6 +124,26 @@ func (p *managedProcess) running() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.cmd != nil && p.cmd.Process != nil
+}
+
+func (p *managedProcess) status() map[string]any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	running := p.cmd != nil && p.cmd.Process != nil
+	pid := 0
+	if running {
+		pid = p.cmd.Process.Pid
+	}
+	return map[string]any{
+		"running":      running,
+		"pid":          pid,
+		"restarts":     p.restarts,
+		"started_at":   formatTime(p.lastStart),
+		"last_exit_at": formatTime(p.lastExit),
+		"last_error":   p.lastErr,
+		"command":      p.command,
+		"args":         append([]string(nil), p.args...),
+	}
 }
 
 type mjpegHub struct {
@@ -215,11 +257,16 @@ func (h *mjpegHub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type mjpegRelay struct {
-	mu     sync.Mutex
-	name   string
-	cmd    *exec.Cmd
-	cancel context.CancelFunc
-	hub    *mjpegHub
+	mu           sync.Mutex
+	name         string
+	cmd          *exec.Cmd
+	cancel       context.CancelFunc
+	hub          *mjpegHub
+	lastStart    time.Time
+	lastExit     time.Time
+	lastErr      string
+	restarts     uint64
+	framePumpErr string
 }
 
 func (r *mjpegRelay) start(input string, width, fps int) error {
@@ -247,11 +294,15 @@ func (r *mjpegRelay) start(input string, width, fps int) error {
 	)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		r.lastErr = err.Error()
+		r.lastExit = time.Now()
 		cancel()
 		return err
 	}
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
+		r.lastErr = err.Error()
+		r.lastExit = time.Now()
 		cancel()
 		return err
 	}
@@ -259,10 +310,17 @@ func (r *mjpegRelay) start(input string, width, fps int) error {
 	r.name = "web-relay"
 	r.cmd = cmd
 	r.cancel = cancel
+	r.lastStart = time.Now()
+	r.restarts++
+	r.lastErr = ""
+	r.framePumpErr = ""
 	go func() {
 		if err := pumpMJPEGFrames(stdout, r.hub); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("web relay frame pump exited: %v", err)
+			r.setFramePumpErr(err.Error())
+			return
 		}
+		r.setFramePumpErr("")
 	}()
 	go r.wait("web-relay", cmd)
 	return nil
@@ -276,6 +334,10 @@ func (r *mjpegRelay) wait(name string, cmd *exec.Cmd) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.cmd == cmd {
+		r.lastExit = time.Now()
+		if err != nil && !errors.Is(err, context.Canceled) {
+			r.lastErr = err.Error()
+		}
 		r.cmd = nil
 		r.cancel = nil
 		r.name = ""
@@ -284,14 +346,18 @@ func (r *mjpegRelay) wait(name string, cmd *exec.Cmd) {
 
 func (r *mjpegRelay) stop() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.cancel == nil {
+		r.mu.Unlock()
 		return nil
 	}
-	r.cancel()
+	cancel := r.cancel
 	r.cancel = nil
 	r.cmd = nil
 	r.name = ""
+	r.lastErr = "stopped by request"
+	r.lastExit = time.Now()
+	r.mu.Unlock()
+	cancel()
 	return nil
 }
 
@@ -299,6 +365,31 @@ func (r *mjpegRelay) running() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.cmd != nil && r.cmd.Process != nil
+}
+
+func (r *mjpegRelay) setFramePumpErr(v string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.framePumpErr = v
+}
+
+func (r *mjpegRelay) status() map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	running := r.cmd != nil && r.cmd.Process != nil
+	pid := 0
+	if running {
+		pid = r.cmd.Process.Pid
+	}
+	return map[string]any{
+		"running":          running,
+		"pid":              pid,
+		"restarts":         r.restarts,
+		"started_at":       formatTime(r.lastStart),
+		"last_exit_at":     formatTime(r.lastExit),
+		"last_error":       r.lastErr,
+		"frame_pump_error": r.framePumpErr,
+	}
 }
 
 func pumpMJPEGFrames(reader io.Reader, hub *mjpegHub) error {
@@ -349,6 +440,9 @@ type server struct {
 	miracast     managedProcess
 	streamMu     sync.Mutex
 	streamWanted bool
+	startedAt    time.Time
+	eventsMu     sync.Mutex
+	events       []string
 }
 
 type wifiNetwork struct {
@@ -360,6 +454,10 @@ type wifiNetwork struct {
 type wifiConnectReq struct {
 	SSID     string `json:"ssid"`
 	Password string `json:"password"`
+}
+
+type toggleReq struct {
+	Enabled *bool `json:"enabled"`
 }
 
 func main() {
@@ -390,20 +488,27 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	srv := &server{cfg: cfg, streamHub: newMJPEGHub()}
+	srv := &server{cfg: cfg, streamHub: newMJPEGHub(), startedAt: time.Now()}
 	srv.webRelay.hub = srv.streamHub
 	srv.startStreamServer()
 	srv.startStreamSupervisor(ctx)
+	srv.addEvent("service boot: control_port=%d stream_port=%d", cfg.ListenPort, cfg.WebStreamPort)
 
 	if cfg.AutoStartStream {
 		if err := srv.startStream(); err != nil {
 			log.Printf("stream auto-start failed: %v", err)
+			srv.addEvent("auto start stream failed: %v", err)
 		}
+	} else {
+		srv.addEvent("auto start stream disabled")
 	}
 	if cfg.AutoStartMiracast {
 		if err := srv.startMiracast(); err != nil {
 			log.Printf("miracast auto-start failed: %v", err)
+			srv.addEvent("auto start miracast failed: %v", err)
 		}
+	} else {
+		srv.addEvent("auto start miracast disabled")
 	}
 
 	mux := http.NewServeMux()
@@ -414,8 +519,11 @@ func main() {
 	mux.HandleFunc("/api/wifi/connect", srv.handleWifiConnect)
 	mux.HandleFunc("/api/stream/start", srv.handleStreamStart)
 	mux.HandleFunc("/api/stream/stop", srv.handleStreamStop)
+	mux.HandleFunc("/api/stream/set", srv.handleStreamSet)
 	mux.HandleFunc("/api/miracast/start", srv.handleMiracastStart)
 	mux.HandleFunc("/api/miracast/stop", srv.handleMiracastStop)
+	mux.HandleFunc("/api/miracast/set", srv.handleMiracastSet)
+	mux.HandleFunc("/api/debug/journal", srv.handleDebugJournal)
 
 	controlServer := &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", cfg.ListenAddr, cfg.ListenPort),
@@ -443,6 +551,7 @@ func main() {
 
 func (s *server) startStream() error {
 	s.setStreamWanted(true)
+	s.addEvent("stream switch -> on")
 	hdmiInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=65536&buffer_size=262144&overrun_nonfatal=1", s.cfg.HDMIInPort)
 	webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=65536&buffer_size=262144&overrun_nonfatal=1", s.cfg.WebInPort)
 
@@ -450,13 +559,19 @@ func (s *server) startStream() error {
 	hdmiErr := s.startHdmiPlayer(hdmiInput)
 
 	if hdmiErr != nil && webErr != nil {
+		s.addEvent("stream start failed: hdmi=%v web=%v", hdmiErr, webErr)
 		return fmt.Errorf("hdmi: %v; web: %v", hdmiErr, webErr)
 	}
 	if hdmiErr != nil {
 		log.Printf("hdmi playback failed, keeping web relay running: %v", hdmiErr)
+		s.addEvent("hdmi start failed: %v", hdmiErr)
 	}
 	if webErr != nil {
 		log.Printf("web relay failed, keeping hdmi playback running: %v", webErr)
+		s.addEvent("web relay start failed: %v", webErr)
+	}
+	if hdmiErr == nil || webErr == nil {
+		s.addEvent("stream start accepted: hdmi_running=%v web_running=%v", s.hdmi.running(), s.webRelay.running())
 	}
 	return nil
 }
@@ -542,12 +657,18 @@ func (s *server) startHdmiPlayer(input string) error {
 
 func (s *server) stopStream() error {
 	s.setStreamWanted(false)
+	s.addEvent("stream switch -> off")
 	var firstErr error
 	if err := s.hdmi.stop(); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if err := s.webRelay.stop(); err != nil && firstErr == nil {
 		firstErr = err
+	}
+	if firstErr != nil {
+		s.addEvent("stream stop failed: %v", firstErr)
+	} else {
+		s.addEvent("stream stopped")
 	}
 	return firstErr
 }
@@ -580,12 +701,18 @@ func (s *server) startStreamSupervisor(ctx context.Context) {
 					webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=65536&buffer_size=262144&overrun_nonfatal=1", s.cfg.WebInPort)
 					if err := s.webRelay.start(webInput, s.cfg.WebPreviewWidth, s.cfg.WebPreviewFPS); err != nil {
 						log.Printf("stream supervisor: web relay restart failed: %v", err)
+						s.addEvent("supervisor web relay restart failed: %v", err)
+					} else {
+						s.addEvent("supervisor restarted web relay")
 					}
 				}
 				if !s.hdmi.running() {
 					hdmiInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=65536&buffer_size=262144&overrun_nonfatal=1", s.cfg.HDMIInPort)
 					if err := s.startHdmiPlayer(hdmiInput); err != nil {
 						log.Printf("stream supervisor: hdmi player restart failed: %v", err)
+						s.addEvent("supervisor hdmi restart failed: %v", err)
+					} else {
+						s.addEvent("supervisor restarted hdmi player")
 					}
 				}
 			}
@@ -595,16 +722,30 @@ func (s *server) startStreamSupervisor(ctx context.Context) {
 
 func (s *server) startMiracast() error {
 	if _, err := exec.LookPath("miracle-wifid"); err != nil {
+		s.addEvent("miracast start failed: miracle-wifid not found")
 		return fmt.Errorf("miracle-wifid not found")
 	}
 	if _, err := exec.LookPath("miracle-sinkctl"); err != nil {
+		s.addEvent("miracast start failed: miracle-sinkctl not found")
 		return fmt.Errorf("miracle-sinkctl not found")
 	}
-	return s.miracast.start("miracast", "bash", nil, "-lc", "miracle-wifid --log-level info & sleep 2; miracle-sinkctl run")
+	err := s.miracast.start("miracast", "bash", nil, "-lc", "miracle-wifid --log-level info & sleep 2; miracle-sinkctl run")
+	if err != nil {
+		s.addEvent("miracast start failed: %v", err)
+	} else {
+		s.addEvent("miracast switch -> on")
+	}
+	return err
 }
 
 func (s *server) stopMiracast() error {
-	return s.miracast.stop()
+	err := s.miracast.stop()
+	if err != nil {
+		s.addEvent("miracast stop failed: %v", err)
+	} else {
+		s.addEvent("miracast switch -> off")
+	}
+	return err
 }
 
 func (s *server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -617,84 +758,491 @@ func (s *server) handleIndex(w http.ResponseWriter, r *http.Request) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>PiHub Setup</title>
+<title>PiHub Control</title>
 <style>
-:root { --bg:#f6f4ef; --panel:#fff; --ink:#17212b; --accent:#0f766e; --warn:#a16207; }
-body { margin:0; font-family:"Noto Sans JP", sans-serif; background:radial-gradient(circle at 15% 20%, #fff8dc, transparent 40%), linear-gradient(135deg, #f6f4ef, #ebe7de); color:var(--ink); }
-main { max-width:980px; margin:24px auto; padding:0 16px; }
-.card { background:var(--panel); border-radius:16px; box-shadow:0 8px 30px rgba(23,33,43,.08); padding:16px; margin-bottom:14px; }
-button { border:0; border-radius:10px; padding:10px 14px; background:var(--accent); color:#fff; font-weight:700; cursor:pointer; }
-button.secondary { background:#334155; }
-button.warn { background:var(--warn); }
-input, select { width:100%; margin:8px 0; padding:10px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box; }
-.row { display:flex; gap:10px; flex-wrap:wrap; }
-pre { background:#0b1622; color:#d0e3ff; border-radius:10px; padding:12px; overflow:auto; }
-.small { font-size:13px; color:#475569; }
+:root {
+	--bg-a: #f0ece4;
+	--bg-b: #dfe8df;
+	--panel: #ffffff;
+	--ink: #1f2937;
+	--muted: #586477;
+	--ok: #0f766e;
+	--warn: #b45309;
+	--bad: #b42318;
+	--line: #d7dee8;
+}
+body {
+	margin: 0;
+	font-family: "Noto Sans JP", sans-serif;
+	color: var(--ink);
+	background:
+		radial-gradient(75vw 60vh at 8% 10%, #fff4d8 0%, transparent 50%),
+		radial-gradient(90vw 70vh at 95% 85%, #d7f1e8 0%, transparent 55%),
+		linear-gradient(140deg, var(--bg-a), var(--bg-b));
+}
+main {
+	max-width: 1080px;
+	margin: 20px auto;
+	padding: 0 14px 20px;
+}
+.card {
+	background: var(--panel);
+	border-radius: 16px;
+	border: 1px solid var(--line);
+	box-shadow: 0 10px 32px rgba(24, 38, 57, 0.08);
+	padding: 14px;
+	margin-bottom: 12px;
+}
+.grid {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 12px;
+}
+.row {
+	display: flex;
+	gap: 10px;
+	align-items: center;
+	flex-wrap: wrap;
+}
+.small {
+	color: var(--muted);
+	font-size: 13px;
+}
+.pill {
+	display: inline-block;
+	padding: 4px 10px;
+	border-radius: 999px;
+	font-weight: 700;
+	font-size: 12px;
+	background: #e2e8f0;
+	color: #0f172a;
+}
+.pill.ok { background: #d1fae5; color: #065f46; }
+.pill.warn { background: #ffedd5; color: #9a3412; }
+.pill.bad { background: #fee2e2; color: #991b1b; }
+.switch-row {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	padding: 10px 0;
+	border-bottom: 1px dashed var(--line);
+}
+.switch-row:last-child { border-bottom: none; }
+.switch-wrap {
+	position: relative;
+	display: inline-block;
+	width: 60px;
+	height: 34px;
+}
+.switch-wrap input { opacity: 0; width: 0; height: 0; }
+.slider {
+	position: absolute;
+	cursor: pointer;
+	top: 0;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	background: #cbd5e1;
+	transition: .2s;
+	border-radius: 999px;
+}
+.slider:before {
+	position: absolute;
+	content: "";
+	height: 26px;
+	width: 26px;
+	left: 4px;
+	top: 4px;
+	background: #fff;
+	transition: .2s;
+	border-radius: 50%;
+	box-shadow: 0 2px 6px rgba(0, 0, 0, .2);
+}
+input:checked + .slider { background: #0f766e; }
+input:checked + .slider:before { transform: translateX(26px); }
+input:disabled + .slider { opacity: .5; cursor: wait; }
+button {
+	border: 0;
+	border-radius: 10px;
+	padding: 9px 12px;
+	font-weight: 700;
+	cursor: pointer;
+	background: #1f2937;
+	color: #fff;
+}
+button.alt { background: #475569; }
+button:disabled { opacity: .5; cursor: wait; }
+input, select {
+	width: 100%;
+	margin: 8px 0;
+	padding: 10px;
+	border: 1px solid var(--line);
+	border-radius: 9px;
+	box-sizing: border-box;
+	font-size: 15px;
+}
+.banner {
+	padding: 10px 12px;
+	border-radius: 10px;
+	font-weight: 700;
+	margin-bottom: 8px;
+	display: none;
+}
+.banner.ok { display: block; background: #d1fae5; color: #065f46; }
+.banner.warn { display: block; background: #ffedd5; color: #9a3412; }
+.banner.bad { display: block; background: #fee2e2; color: #991b1b; }
+pre {
+	margin: 0;
+	padding: 12px;
+	border-radius: 10px;
+	background: #0b1622;
+	color: #d0e3ff;
+	overflow: auto;
+	font-size: 12px;
+	line-height: 1.45;
+	max-height: 320px;
+}
+.kv {
+	display: grid;
+	grid-template-columns: 170px 1fr;
+	gap: 6px;
+	font-size: 14px;
+	margin-top: 8px;
+}
+.kv div:nth-child(odd) { color: var(--muted); }
+@media (max-width: 840px) {
+	.grid { grid-template-columns: 1fr; }
+	.kv { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
 <main>
 	<div class="card">
-		<h1>PiHub 初回セットアップ</h1>
-		<p class="small">LANでPiと接続されたPCから、この画面でWi-Fi接続と映像制御ができます。</p>
-	</div>
-	<div class="card">
-		<h2>Wi-Fi接続</h2>
-		<div class="row"><button id="scan">Wi-Fi再スキャン</button></div>
-		<select id="ssid"></select>
-		<input id="pass" type="password" placeholder="Wi-Fiパスワード" />
-		<button id="connect">Wi-Fi接続</button>
-	</div>
-	<div class="card">
-		<h2>映像モード</h2>
+		<h1>PiHub コントロール</h1>
+		<p class="small">ライブ映像の状態とプロセス状態を同時に確認できます。問題が出たらこの画面で原因を特定してください。</p>
+		<div id="banner" class="banner"></div>
 		<div class="row">
-			<button id="streamStart">PC映像を開始</button>
-			<button id="streamStop" class="secondary">PC映像を停止</button>
-			<button id="mcStart">Miracast開始</button>
-			<button id="mcStop" class="warn">Miracast停止</button>
-			<button onclick="location.href='/viewer'">Webビューアを開く</button>
+			<span>ライブ健全性:</span>
+			<span id="health" class="pill">unknown</span>
+			<span class="small" id="healthMsg">status loading...</span>
 		</div>
 	</div>
-	<div class="card">
-		<h2>状態</h2>
-		<pre id="status">loading...</pre>
+
+	<div class="grid">
+		<div class="card">
+			<h2>映像スイッチ</h2>
+			<div class="switch-row">
+				<div>
+					<div><strong>PC映像ストリーム</strong></div>
+					<div class="small">ONでHDMI表示とWeb relayを維持。OFFで両方停止。</div>
+				</div>
+				<label class="switch-wrap">
+					<input type="checkbox" id="streamSwitch" />
+					<span class="slider"></span>
+				</label>
+			</div>
+			<div class="switch-row">
+				<div>
+					<div><strong>Miracast</strong></div>
+					<div class="small">必要時のみON。通常のPC送信とは別経路です。</div>
+				</div>
+				<label class="switch-wrap">
+					<input type="checkbox" id="miracastSwitch" />
+					<span class="slider"></span>
+				</label>
+			</div>
+			<div class="row" style="margin-top:10px;">
+				<button id="refreshNow">状態を今すぐ更新</button>
+				<button id="openViewer" class="alt">Webビューアを開く</button>
+				<button id="openSnapshot" class="alt">Snapshotを開く</button>
+			</div>
+		</div>
+
+		<div class="card">
+			<h2>Wi-Fi接続</h2>
+			<div class="row">
+				<button id="scan">Wi-Fi再スキャン</button>
+			</div>
+			<select id="ssid"></select>
+			<input id="pass" type="password" placeholder="Wi-Fiパスワード" />
+			<div class="row">
+				<button id="connect">Wi-Fi接続</button>
+			</div>
+		</div>
+	</div>
+
+	<div class="grid">
+		<div class="card">
+			<h2>診断サマリー</h2>
+			<div class="kv" id="summary"></div>
+		</div>
+		<div class="card">
+			<h2>最近イベント</h2>
+			<pre id="events">loading...</pre>
+		</div>
+	</div>
+
+	<div class="grid">
+		<div class="card">
+			<h2>状態JSON</h2>
+			<pre id="status">loading...</pre>
+		</div>
+		<div class="card">
+			<h2>サービスログ (journalctl)</h2>
+			<div class="row" style="margin-bottom:8px;">
+				<button id="refreshLog" class="alt">ログ更新</button>
+			</div>
+			<pre id="journal">loading...</pre>
+		</div>
 	</div>
 </main>
 <script>
-async function jget(path, opts) {
-	const r = await fetch(path, opts || {});
-	const t = await r.text();
-	try { return JSON.parse(t); } catch { return { raw: t }; }
+let latestStatus = null;
+let busy = false;
+
+function setBanner(level, message) {
+	const b = document.getElementById('banner');
+	b.className = 'banner ' + level;
+	b.textContent = message;
 }
+
+function setBusy(v) {
+	busy = v;
+	document.getElementById('streamSwitch').disabled = v;
+	document.getElementById('miracastSwitch').disabled = v;
+	document.getElementById('connect').disabled = v;
+	document.getElementById('scan').disabled = v;
+}
+
+async function jreq(path, opts) {
+	const controller = new AbortController();
+	const timer = setTimeout(function() { controller.abort(); }, 6000);
+	try {
+		const request = Object.assign({ cache: 'no-store', signal: controller.signal }, opts || {});
+		const res = await fetch(path, request);
+		const text = await res.text();
+		let data;
+		try {
+			data = JSON.parse(text);
+		} catch (_) {
+			data = { raw: text };
+		}
+		if (!res.ok) {
+			throw new Error(data.error || ('HTTP ' + res.status));
+		}
+		return data;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 async function refreshNetworks() {
-	const data = await jget('/api/wifi/scan');
+	const data = await jreq('/api/wifi/scan');
 	const ssid = document.getElementById('ssid');
 	ssid.innerHTML = '';
-	(data.networks || []).forEach(n => {
+	(data.networks || []).forEach(function(n) {
 		const o = document.createElement('option');
 		o.value = n.ssid;
 		o.textContent = (n.ssid || '(hidden)') + ' (' + n.signal + '%) ' + n.security;
 		ssid.appendChild(o);
 	});
+	if ((data.networks || []).length === 0) {
+		const o = document.createElement('option');
+		o.value = '';
+		o.textContent = '見つかりませんでした';
+		ssid.appendChild(o);
+	}
 }
+
+function healthText(data) {
+	if (!data) {
+		return { cls: 'warn', pill: 'unknown', msg: '状態取得待ち' };
+	}
+	if (!data.stream_wanted) {
+		return { cls: 'warn', pill: 'stopped', msg: 'ストリームスイッチがOFFです' };
+	}
+	if (data.stream_health === 'live') {
+		return { cls: 'ok', pill: 'live', msg: 'ライブフレーム受信中' };
+	}
+	if (data.stream_health === 'stale') {
+		return { cls: 'warn', pill: 'stale', msg: 'フレームが古いです。PC送信とLANを確認してください' };
+	}
+	if (data.stream_health === 'waiting_input') {
+		return { cls: 'warn', pill: 'waiting', msg: 'プロセス起動中ですが入力が来ていません' };
+	}
+	if (data.stream_health === 'process_down') {
+		return { cls: 'bad', pill: 'down', msg: '再生プロセスが停止しています。ログを確認してください' };
+	}
+	return { cls: 'warn', pill: 'unknown', msg: '状態未確定' };
+}
+
+function renderSummary(data) {
+	const d = data.debug || {};
+	const p = (d.processes || {});
+	const rows = [
+		['stream_wanted', String(!!data.stream_wanted)],
+		['has_live_frame', String(!!data.has_live_frame)],
+		['frame_age_sec', String(data.frame_age_sec || 0)],
+		['real_frames', String(data.real_frames || 0)],
+		['real_bytes', String(data.real_bytes || 0)],
+		['hdmi_running', String(!!data.hdmi_running)],
+		['web_relay_running', String(!!data.web_relay_running)],
+		['hdmi_restarts', String(((p.hdmi || {}).restarts) || 0)],
+		['relay_restarts', String(((p.web_relay || {}).restarts) || 0)],
+		['uptime_sec', String(d.uptime_sec || 0)],
+		['viewer_url', data.viewer_url || '-'],
+		['snapshot_url', data.snapshot_url || '-']
+	];
+	const box = document.getElementById('summary');
+	box.innerHTML = '';
+	rows.forEach(function(pair) {
+		const k = document.createElement('div');
+		k.textContent = pair[0];
+		const v = document.createElement('div');
+		v.textContent = pair[1];
+		box.appendChild(k);
+		box.appendChild(v);
+	});
+
+	const ev = (d.events || []);
+	document.getElementById('events').textContent = ev.length ? ev.join('\n') : 'eventなし';
+}
+
 async function refreshStatus() {
-	const data = await jget('/api/status');
+	const data = await jreq('/api/status');
+	latestStatus = data;
 	document.getElementById('status').textContent = JSON.stringify(data, null, 2);
+	document.getElementById('streamSwitch').checked = !!data.stream_wanted;
+	document.getElementById('miracastSwitch').checked = !!data.miracast_running;
+
+	const h = healthText(data);
+	const pill = document.getElementById('health');
+	pill.className = 'pill ' + h.cls;
+	pill.textContent = h.pill;
+	document.getElementById('healthMsg').textContent = h.msg;
+
+	renderSummary(data);
 }
-document.getElementById('scan').onclick = async () => { await refreshNetworks(); await refreshStatus(); };
-document.getElementById('connect').onclick = async () => {
+
+async function refreshJournal() {
+	try {
+		const data = await jreq('/api/debug/journal?lines=120');
+		document.getElementById('journal').textContent = data.logs || '(ログなし)';
+	} catch (e) {
+		document.getElementById('journal').textContent = 'ログ取得失敗: ' + e.message;
+	}
+}
+
+async function setSwitch(path, enabled, label) {
+	if (busy) {
+		return;
+	}
+	setBusy(true);
+	try {
+		await jreq(path, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ enabled: enabled })
+		});
+		setBanner('ok', label + (enabled ? ' ON' : ' OFF') + ' に変更しました');
+	} catch (e) {
+		setBanner('bad', label + ' の変更に失敗: ' + e.message);
+	} finally {
+		setBusy(false);
+		try {
+			await refreshStatus();
+		} catch (e) {
+			setBanner('warn', '状態再取得失敗: ' + e.message);
+		}
+	}
+}
+
+document.getElementById('streamSwitch').addEventListener('change', function(ev) {
+	setSwitch('/api/stream/set', !!ev.target.checked, 'ストリーム');
+});
+
+document.getElementById('miracastSwitch').addEventListener('change', function(ev) {
+	setSwitch('/api/miracast/set', !!ev.target.checked, 'Miracast');
+});
+
+document.getElementById('scan').addEventListener('click', async function() {
+	try {
+		setBusy(true);
+		await refreshNetworks();
+		setBanner('ok', 'Wi-Fi一覧を更新しました');
+	} catch (e) {
+		setBanner('bad', 'Wi-Fiスキャン失敗: ' + e.message);
+	} finally {
+		setBusy(false);
+	}
+});
+
+document.getElementById('connect').addEventListener('click', async function() {
 	const ssid = document.getElementById('ssid').value;
 	const password = document.getElementById('pass').value;
-	await jget('/api/wifi/connect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ssid, password })});
-	await refreshStatus();
-};
-document.getElementById('streamStart').onclick = async () => { await jget('/api/stream/start', { method: 'POST' }); await refreshStatus(); };
-document.getElementById('streamStop').onclick = async () => { await jget('/api/stream/stop', { method: 'POST' }); await refreshStatus(); };
-document.getElementById('mcStart').onclick = async () => { await jget('/api/miracast/start', { method: 'POST' }); await refreshStatus(); };
-document.getElementById('mcStop').onclick = async () => { await jget('/api/miracast/stop', { method: 'POST' }); await refreshStatus(); };
-refreshNetworks();
-refreshStatus();
-setInterval(refreshStatus, 3000);
+	if (!ssid) {
+		setBanner('warn', 'SSIDを選択してください');
+		return;
+	}
+	try {
+		setBusy(true);
+		await jreq('/api/wifi/connect', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ ssid: ssid, password: password })
+		});
+		setBanner('ok', 'Wi-Fi接続を要求しました');
+		await refreshStatus();
+	} catch (e) {
+		setBanner('bad', 'Wi-Fi接続失敗: ' + e.message);
+	} finally {
+		setBusy(false);
+	}
+});
+
+document.getElementById('refreshNow').addEventListener('click', async function() {
+	try {
+		await refreshStatus();
+		await refreshJournal();
+		setBanner('ok', '状態を更新しました');
+	} catch (e) {
+		setBanner('bad', '状態更新失敗: ' + e.message);
+	}
+});
+
+document.getElementById('refreshLog').addEventListener('click', refreshJournal);
+
+document.getElementById('openViewer').addEventListener('click', function() {
+	if (latestStatus && latestStatus.viewer_url) {
+		window.open(latestStatus.viewer_url, '_blank');
+	}
+});
+
+document.getElementById('openSnapshot').addEventListener('click', function() {
+	if (latestStatus && latestStatus.snapshot_url) {
+		window.open(latestStatus.snapshot_url + '?t=' + Date.now(), '_blank');
+	}
+});
+
+(async function boot() {
+	try {
+		await refreshNetworks();
+		await refreshStatus();
+		await refreshJournal();
+		setBanner('ok', 'PiHub UI ready');
+	} catch (e) {
+		setBanner('bad', '初期化失敗: ' + e.message);
+	}
+	setInterval(function() {
+		refreshStatus().catch(function(e) {
+			setBanner('warn', '状態更新エラー: ' + e.message);
+		});
+	}, 2500);
+	setInterval(function() {
+		refreshJournal();
+	}, 7000);
+})();
 </script>
 </body>
 </html>`)
@@ -744,16 +1292,46 @@ setTimeout(() => {
 }
 
 func (s *server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	now := time.Now()
+	streamWanted := s.isStreamWanted()
 	hasReal, realFrames, realBytes, lastFrameAt := s.streamHub.liveStats()
+	frameAgeSec := 0
+	if !lastFrameAt.IsZero() {
+		frameAgeSec = int(now.Sub(lastFrameAt).Seconds())
+		if frameAgeSec < 0 {
+			frameAgeSec = 0
+		}
+	}
+
+	streamHealth := "process_down"
+	statusMessage := "stream process not running"
+	switch {
+	case !streamWanted:
+		streamHealth = "stopped"
+		statusMessage = "stream switch is off"
+	case hasReal && frameAgeSec <= 4:
+		streamHealth = "live"
+		statusMessage = "live frames are flowing"
+	case hasReal && frameAgeSec > 4:
+		streamHealth = "stale"
+		statusMessage = "frames are stale"
+	case !hasReal && (s.hdmi.running() || s.webRelay.running()):
+		streamHealth = "waiting_input"
+		statusMessage = "stream processes are up but no live frame yet"
+	}
+
 	lastFrameText := ""
 	if !lastFrameAt.IsZero() {
 		lastFrameText = lastFrameAt.Format(time.RFC3339)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"time":              time.Now().Format(time.RFC3339),
+		"time":              now.Format(time.RFC3339),
 		"hdmi_running":      s.hdmi.running(),
 		"web_relay_running": s.webRelay.running(),
 		"stream_running":    s.hdmi.running() && s.webRelay.running(),
+		"stream_wanted":     streamWanted,
+		"stream_health":     streamHealth,
+		"status_message":    statusMessage,
 		"miracast_running":  s.miracast.running(),
 		"wifi_connected":    wifiConnected(),
 		"ips":               listIPs(),
@@ -761,8 +1339,18 @@ func (s *server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"real_frames":       realFrames,
 		"real_bytes":        realBytes,
 		"last_frame_at":     lastFrameText,
+		"frame_age_sec":     frameAgeSec,
 		"viewer_url":        fmt.Sprintf("http://%s:%d/viewer", detectPrimaryIP(), s.cfg.ListenPort),
 		"snapshot_url":      fmt.Sprintf("http://%s:%d/snapshot.jpg", detectPrimaryIP(), s.cfg.WebStreamPort),
+		"debug": map[string]any{
+			"uptime_sec": int(now.Sub(s.startedAt).Seconds()),
+			"processes": map[string]any{
+				"hdmi":      s.hdmi.status(),
+				"web_relay": s.webRelay.status(),
+				"miracast":  s.miracast.status(),
+			},
+			"events": s.getEvents(20),
+		},
 	})
 }
 
@@ -791,13 +1379,16 @@ func (s *server) handleWifiConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(req.SSID) == "" {
+		s.addEvent("wifi connect rejected: empty ssid")
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ssid required"})
 		return
 	}
 	if err := connectWiFi(req.SSID, req.Password); err != nil {
+		s.addEvent("wifi connect failed for ssid=%q: %v", req.SSID, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	s.addEvent("wifi connect requested for ssid=%q", req.SSID)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "connected"})
 }
 
@@ -825,6 +1416,29 @@ func (s *server) handleStreamStop(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "stream_stopped"})
 }
 
+func (s *server) handleStreamSet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	enabled, err := parseToggle(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.addEvent("api stream set: enabled=%v from=%s", enabled, r.RemoteAddr)
+	if enabled {
+		err = s.startStream()
+	} else {
+		err = s.stopStream()
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "enabled": enabled})
+}
+
 func (s *server) handleMiracastStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -847,6 +1461,128 @@ func (s *server) handleMiracastStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "miracast_stopped"})
+}
+
+func (s *server) handleMiracastSet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	enabled, err := parseToggle(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.addEvent("api miracast set: enabled=%v from=%s", enabled, r.RemoteAddr)
+	if enabled {
+		err = s.startMiracast()
+	} else {
+		err = s.stopMiracast()
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "enabled": enabled})
+}
+
+func (s *server) handleDebugJournal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	lines := 120
+	if q := strings.TrimSpace(r.URL.Query().Get("lines")); q != "" {
+		v, err := strconv.Atoi(q)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid lines"})
+			return
+		}
+		if v < 20 {
+			v = 20
+		}
+		if v > 400 {
+			v = 400
+		}
+		lines = v
+	}
+	logs, err := readServiceJournal("pihub-pi", lines)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"service": "pihub-pi", "lines": lines, "logs": logs})
+}
+
+func parseToggle(r *http.Request) (bool, error) {
+	defer r.Body.Close()
+	var req toggleReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		return false, fmt.Errorf("invalid json")
+	}
+	if req.Enabled == nil {
+		return false, fmt.Errorf("enabled is required")
+	}
+	return *req.Enabled, nil
+}
+
+func (s *server) addEvent(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	entry := fmt.Sprintf("%s %s", time.Now().Format(time.RFC3339), msg)
+	s.eventsMu.Lock()
+	s.events = append(s.events, entry)
+	if len(s.events) > 200 {
+		s.events = append([]string(nil), s.events[len(s.events)-200:]...)
+	}
+	s.eventsMu.Unlock()
+	log.Printf("event: %s", msg)
+}
+
+func (s *server) getEvents(limit int) []string {
+	if limit <= 0 {
+		limit = 20
+	}
+	s.eventsMu.Lock()
+	defer s.eventsMu.Unlock()
+	if len(s.events) == 0 {
+		return []string{}
+	}
+	if limit > len(s.events) {
+		limit = len(s.events)
+	}
+	start := len(s.events) - limit
+	out := make([]string, limit)
+	copy(out, s.events[start:])
+	return out
+}
+
+func formatTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format(time.RFC3339)
+}
+
+func readServiceJournal(unit string, lines int) (string, error) {
+	if _, err := exec.LookPath("journalctl"); err != nil {
+		return "", fmt.Errorf("journalctl not found")
+	}
+	if lines < 20 {
+		lines = 20
+	}
+	if lines > 400 {
+		lines = 400
+	}
+	cmd := exec.Command("journalctl", "-u", unit, "-n", strconv.Itoa(lines), "--no-pager", "--output=short-iso")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return "", fmt.Errorf("journalctl failed: %s", detail)
+	}
+	return string(out), nil
 }
 
 func scanWiFi() ([]wifiNetwork, error) {
@@ -984,26 +1720,36 @@ func logMiddleware(next http.Handler) http.Handler {
 
 func createPlaceholderJPEG(width, height int) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	draw.Draw(img, img.Bounds(), &image.Uniform{C: color.RGBA{R: 10, G: 14, B: 20, A: 255}}, image.Point{}, draw.Src)
-	stripeHeight := height / 8
-	colors := []color.RGBA{
-		{R: 210, G: 60, B: 60, A: 255},
-		{R: 230, G: 150, B: 40, A: 255},
-		{R: 230, G: 210, B: 60, A: 255},
-		{R: 90, G: 170, B: 90, A: 255},
-		{R: 70, G: 140, B: 210, A: 255},
-		{R: 120, G: 90, B: 200, A: 255},
+	draw.Draw(img, img.Bounds(), &image.Uniform{C: color.RGBA{R: 11, G: 18, B: 26, A: 255}}, image.Point{}, draw.Src)
+
+	headerH := height / 9
+	draw.Draw(img, image.Rect(0, 0, width, headerH), &image.Uniform{C: color.RGBA{R: 161, G: 98, B: 7, A: 255}}, image.Point{}, draw.Src)
+
+	panel := image.Rect(width/8, height/4, width*7/8, height*3/4)
+	draw.Draw(img, panel, &image.Uniform{C: color.RGBA{R: 31, G: 41, B: 55, A: 255}}, image.Point{}, draw.Src)
+
+	border := color.RGBA{R: 251, G: 191, B: 36, A: 255}
+	for i := 0; i < 6; i++ {
+		x0 := panel.Min.X - i
+		y0 := panel.Min.Y - i
+		x1 := panel.Max.X + i
+		y1 := panel.Max.Y + i
+		draw.Draw(img, image.Rect(x0, y0, x1, y0+1), &image.Uniform{C: border}, image.Point{}, draw.Src)
+		draw.Draw(img, image.Rect(x0, y1-1, x1, y1), &image.Uniform{C: border}, image.Point{}, draw.Src)
+		draw.Draw(img, image.Rect(x0, y0, x0+1, y1), &image.Uniform{C: border}, image.Point{}, draw.Src)
+		draw.Draw(img, image.Rect(x1-1, y0, x1, y1), &image.Uniform{C: border}, image.Point{}, draw.Src)
 	}
-	for i, c := range colors {
-		y0 := (i + 1) * stripeHeight
-		y1 := y0 + stripeHeight/2
-		if y1 > height {
-			y1 = height
+
+	for y := panel.Min.Y + 16; y < panel.Max.Y-16; y += 18 {
+		for x := panel.Min.X + 16; x < panel.Max.X-16; x += 18 {
+			shade := uint8(70)
+			if (x+y)%36 == 0 {
+				shade = 100
+			}
+			draw.Draw(img, image.Rect(x, y, x+6, y+6), &image.Uniform{C: color.RGBA{R: shade, G: shade, B: shade, A: 255}}, image.Point{}, draw.Src)
 		}
-		draw.Draw(img, image.Rect(width/6, y0, width*5/6, y1), &image.Uniform{C: c}, image.Point{}, draw.Src)
 	}
-	center := image.Rect(width/4, height/3, width*3/4, height*2/3)
-	draw.Draw(img, center, &image.Uniform{C: color.RGBA{R: 245, G: 245, B: 245, A: 255}}, image.Point{}, draw.Src)
+
 	buf := &bytes.Buffer{}
 	_ = jpeg.Encode(buf, img, &jpeg.Options{Quality: 80})
 	return buf.Bytes()
