@@ -33,14 +33,33 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   exit 1
 fi
 
-SESSION_TYPE="${XDG_SESSION_TYPE:-}"
-if [[ "${SESSION_TYPE}" == "wayland" || -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-  if ! command -v wf-recorder >/dev/null 2>&1; then
-    echo "wf-recorder is required on Wayland/Hyprland."
-    echo "Install example (Arch): sudo pacman -S wf-recorder"
-    echo "Install example (Ubuntu): sudo apt install wf-recorder"
-    exit 1
-  fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required."
+  exit 1
+fi
+
+if ! command -v gst-launch-1.0 >/dev/null 2>&1; then
+  echo "gstreamer (gst-launch-1.0) is required."
+  exit 1
+fi
+
+if ! gst-inspect-1.0 pipewiresrc >/dev/null 2>&1; then
+  echo "gstreamer pipewire plugin (pipewiresrc) is required."
+  exit 1
+fi
+
+if ! gst-inspect-1.0 x264enc >/dev/null 2>&1; then
+  echo "gstreamer x264 encoder plugin (x264enc) is required."
+  exit 1
+fi
+
+if ! python3 - <<'PY' >/dev/null 2>&1
+import gi
+from gi.repository import Gio  # noqa: F401
+PY
+then
+  echo "python3-gi (Gio introspection) is required."
+  exit 1
 fi
 
 echo "[1/4] Build PC sender"
@@ -49,27 +68,22 @@ mkdir -p "${HOME}/.local/bin"
 go build -o "${HOME}/.local/bin/pihub-pc" ./cmd/pihub-pc
 chmod +x "${HOME}/.local/bin/pihub-pc"
 install -m 0755 "${ROOT_DIR}/scripts/pc/launch_sender.sh" "${HOME}/.local/bin/pihub-pc-launch"
+install -m 0755 "${ROOT_DIR}/scripts/pc/portal_stream.py" "${HOME}/.local/bin/pihub-pc-portal-stream"
 
 echo "[2/4] Create config"
 mkdir -p "${HOME}/.config/pihub"
-if [[ "${SESSION_TYPE}" == "wayland" || -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-  cat >"${HOME}/.config/pihub/pihub-pc.env" <<EOF
-PIHUB_PC_FLAGS="--capture-backend auto --width 1280 --height 720 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001 --fallback-testsrc=true --wayland-allow-monitor-control=false --wayland-ensure-virtual-output=false --wayland-remove-virtual-output=false"
+cat >"${HOME}/.config/pihub/pihub-pc.env" <<'EOF'
+PIHUB_PC_FLAGS="--capture-backend portal --width 1280 --height 720 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001 --fallback-testsrc=false"
 EOF
-else
-  cat >"${HOME}/.config/pihub/pihub-pc.env" <<'EOF'
-PIHUB_PC_FLAGS="--capture-backend auto --display :0.0 --width 1280 --height 720 --fps 30 --target-host 192.168.50.1 --hdmi-port 5000 --web-port 5001 --fallback-testsrc=true"
-EOF
-fi
 
 echo "[3/4] Install user service"
 mkdir -p "${HOME}/.config/systemd/user"
 install -m 0644 "${ROOT_DIR}/deploy/systemd/pihub-pc.service" "${HOME}/.config/systemd/user/pihub-pc.service"
 
 if systemctl --user show-environment >/dev/null 2>&1; then
-  systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR || true
+  systemctl --user import-environment DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS || true
   if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-    dbus-update-activation-environment --systemd DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR || true
+    dbus-update-activation-environment --systemd DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS || true
   fi
 
   systemctl --user daemon-reload
@@ -88,5 +102,5 @@ cat <<'EOF'
 PC setup complete.
 - sender status: systemctl --user status pihub-pc.service
 - LAN接続先Pi: 192.168.50.1 (デフォルト)
-- Wayland/Hyprlandでは wf-recorder を利用して配信します
+- XDG Portal の画面共有ダイアログで共有対象を選択してください
 EOF

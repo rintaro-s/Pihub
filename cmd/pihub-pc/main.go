@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,7 +56,7 @@ func main() {
 	flag.IntVar(&cfg.Width, "width", 1280, "capture width")
 	flag.IntVar(&cfg.Height, "height", 720, "capture height")
 	flag.IntVar(&cfg.FPS, "fps", 30, "capture fps")
-	flag.StringVar(&cfg.CaptureBackend, "capture-backend", "auto", "capture backend: auto|x11|wayland")
+	flag.StringVar(&cfg.CaptureBackend, "capture-backend", "portal", "capture backend: portal|auto|x11|wayland")
 	flag.StringVar(&cfg.WaylandDisplay, "wayland-display", envOrDefault("WAYLAND_DISPLAY", "wayland-0"), "Wayland display name (example: wayland-0)")
 	flag.StringVar(&cfg.WaylandOutput, "wayland-output", "", "Wayland output name; empty means auto-detect active Hyprland monitor")
 	flag.BoolVar(&cfg.WaylandEnsureVirtualOutput, "wayland-ensure-virtual-output", false, "create and use a Hyprland headless virtual output when using Wayland")
@@ -68,7 +69,7 @@ func main() {
 	flag.IntVar(&cfg.WebPort, "web-port", 5001, "Raspberry Pi web relay ingest port")
 	flag.StringVar(&cfg.VideoCodec, "codec", "libx264", "ffmpeg video codec")
 	flag.StringVar(&cfg.Preset, "preset", "ultrafast", "ffmpeg encode preset")
-	flag.BoolVar(&cfg.FallbackTestsrc, "fallback-testsrc", true, "when capture fails, temporarily send a test pattern")
+	flag.BoolVar(&cfg.FallbackTestsrc, "fallback-testsrc", false, "when capture fails, temporarily send a test pattern")
 	flag.IntVar(&cfg.FallbackSeconds, "fallback-seconds", 5, "test pattern duration in seconds after capture failure")
 	flag.BoolVar(&cfg.EnsureVirtualScreen, "ensure-virtual-screen", false, "try to add a virtual monitor via xrandr")
 	flag.StringVar(&cfg.VirtualOutput, "virtual-output", "PIHUB-VIRTUAL", "xrandr monitor name for virtual mode")
@@ -143,69 +144,46 @@ func main() {
 }
 
 func runFFmpeg(ctx context.Context, cfg pcConfig, backend string) error {
-	if backend == "auto" {
-		return runAutoCapture(ctx, cfg)
+	if backend == "portal" || backend == "auto" {
+		return runPortalStreamer(ctx, cfg)
 	}
-
 	if backend == "wayland" {
-		waylandErr := runWaylandPipeline(ctx, cfg)
-		if waylandErr == nil {
-			return nil
-		}
-
-		display := strings.TrimSpace(cfg.Display)
-		if display == "" {
-			display = strings.TrimSpace(os.Getenv("DISPLAY"))
-		}
-		if display != "" {
-			x11Cfg := cfg
-			x11Cfg.Display = display
-			log.Printf("wayland capture failed (%v), trying x11 fallback on display %s", waylandErr, display)
-			x11Err := runX11FFmpeg(ctx, x11Cfg)
-			if x11Err == nil {
-				return nil
-			}
-			return fmt.Errorf("wayland failed: %v; x11 fallback failed: %v", waylandErr, x11Err)
-		}
-
-		return waylandErr
+		return runWaylandPipeline(ctx, cfg)
 	}
 	return runX11FFmpeg(ctx, cfg)
 }
 
-func runAutoCapture(ctx context.Context, cfg pcConfig) error {
-	errs := make([]string, 0, 2)
-
-	display := strings.TrimSpace(cfg.Display)
-	if display == "" {
-		display = strings.TrimSpace(os.Getenv("DISPLAY"))
-	}
-	if display != "" {
-		x11Cfg := cfg
-		x11Cfg.Display = display
-		log.Printf("auto capture: trying x11 on display %s", display)
-		if err := runX11FFmpeg(ctx, x11Cfg); err == nil {
-			return nil
-		} else {
-			errs = append(errs, fmt.Sprintf("x11=%v", err))
+func runPortalStreamer(ctx context.Context, cfg pcConfig) error {
+	streamerPath := ""
+	if selfPath, err := os.Executable(); err == nil {
+		candidate := filepath.Join(filepath.Dir(selfPath), "pihub-pc-portal-stream")
+		if stat, statErr := os.Stat(candidate); statErr == nil && !stat.IsDir() {
+			streamerPath = candidate
 		}
-	} else {
-		errs = append(errs, "x11=display not set")
+	}
+	if streamerPath == "" {
+		if found, err := exec.LookPath("pihub-pc-portal-stream"); err == nil {
+			streamerPath = found
+		}
+	}
+	if streamerPath == "" {
+		return fmt.Errorf("pihub-pc-portal-stream not found")
 	}
 
-	if err := validateWaylandEnv(cfg); err != nil {
-		errs = append(errs, fmt.Sprintf("wayland-env=%v", err))
-		return fmt.Errorf("auto capture failed: %s", strings.Join(errs, "; "))
+	args := []string{
+		"--host", cfg.TargetHost,
+		"--hdmi-port", strconv.Itoa(cfg.HDMIPort),
+		"--web-port", strconv.Itoa(cfg.WebPort),
+		"--width", strconv.Itoa(cfg.Width),
+		"--height", strconv.Itoa(cfg.Height),
+		"--fps", strconv.Itoa(cfg.FPS),
 	}
 
-	log.Printf("auto capture: trying wayland on %s", cfg.WaylandDisplay)
-	if err := runWaylandPipeline(ctx, cfg); err == nil {
-		return nil
-	} else {
-		errs = append(errs, fmt.Sprintf("wayland=%v", err))
-	}
-
-	return fmt.Errorf("auto capture failed: %s", strings.Join(errs, "; "))
+	cmd := exec.CommandContext(ctx, streamerPath, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	log.Printf("portal capture: requesting desktop share via XDG portal")
+	return cmd.Run()
 }
 
 func maybeShowCaptureGuide(err error, lastGuideAt *time.Time) {
@@ -215,23 +193,11 @@ func maybeShowCaptureGuide(err error, lastGuideAt *time.Time) {
 	}
 	*lastGuideAt = now
 
-	msg := "screen capture failed; PiHub is retrying in auto mode. Open GNOME Network Displays or Discord screen share to continue."
+	msg := "screen capture failed. Open desktop share chooser (GNOME Network Displays / Discord) and allow capture."
 	log.Printf("capture guide: %s err=%v", msg, err)
 
 	if _, lookErr := exec.LookPath("notify-send"); lookErr == nil {
 		_ = exec.Command("notify-send", "PiHub capture guide", msg).Run()
-	}
-
-	if _, lookErr := exec.LookPath("gnome-network-displays"); lookErr == nil {
-		log.Printf("capture guide: launching gnome-network-displays")
-		_ = exec.Command("gnome-network-displays").Start()
-		return
-	}
-
-	if _, lookErr := exec.LookPath("discord"); lookErr == nil {
-		log.Printf("capture guide: launching discord")
-		_ = exec.Command("discord").Start()
-		return
 	}
 }
 
@@ -589,10 +555,10 @@ func runHyprctl(cfg pcConfig, args ...string) ([]byte, error) {
 
 func resolveCaptureBackend(cfg pcConfig) string {
 	backend := strings.ToLower(strings.TrimSpace(cfg.CaptureBackend))
-	if backend == "x11" || backend == "wayland" || backend == "auto" {
+	if backend == "x11" || backend == "wayland" || backend == "portal" {
 		return backend
 	}
-	return "auto"
+	return "portal"
 }
 
 func validateWaylandEnv(cfg pcConfig) error {

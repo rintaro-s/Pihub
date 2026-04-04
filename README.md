@@ -64,28 +64,19 @@ bash scripts/pc/setup_pc.sh
 
 `setup_pc.sh` は自動判定します。
 
-- 既定: `--capture-backend auto` (X11grabを優先し、失敗時にWaylandキャプチャへフォールバック)
-- WaylandでもXwaylandが利用可能ならX11経路で配信を継続します
+- 既定: `--capture-backend portal`
+- XDG Desktop Portal の画面共有ダイアログから配信対象を選ぶ方式です
+- display manager の種類に依存しないキャプチャ経路として運用します
 
-Hyprlandで手動起動する場合の例:
-
-```bash
-~/.local/bin/pihub-pc --capture-backend wayland --wayland-display wayland-0 --width 1920 --height 1080 --fps 30 --target-host 192.168.50.1
-```
-
-必要に応じて仮想モニター:
+手動起動する場合の例:
 
 ```bash
-bash scripts/pc/add_virtual_monitor.sh PIHUB-VIRTUAL 1920 1080 60
+~/.local/bin/pihub-pc --capture-backend portal --width 1920 --height 1080 --fps 30 --target-host 192.168.50.1
 ```
-
-注: 物理出力名 (例: HDMI-1) を指定しないでください。レイアウトを壊さない仮想モニター名 (例: PIHUB-VIRTUAL) を使います。
-
-注: 通常運用では headless 仮想出力を強制せず、実モニターをそのままWaylandキャプチャするのが安定です。headless出力は検証用途でのみ有効化してください。
 
 注: GNOME/Waylandで直接キャプチャできない環境では、PiHubがデスクトップ通知で案内を出し、GNOME Network DisplaysやDiscord型の画面共有利用を促します。
 
-注: `capture-backend auto` は display manager 非依存で動作し、X11grabとWaylandキャプチャを順に試行します。両方失敗時は GNOME Network Displays / Discord を起動案内します。
+注: Portal方式の共有ダイアログが出たら、共有対象ディスプレイを選択して許可してください。これがプラグ・アンド・プレイの開始点です。
 
 ## Miracast
 
