@@ -8,10 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"html"
-	"image"
-	"image/color"
-	"image/draw"
-	"image/jpeg"
 	"io"
 	"log"
 	"net"
@@ -147,22 +143,20 @@ func (p *managedProcess) status() map[string]any {
 }
 
 type mjpegHub struct {
-	mu          sync.Mutex
-	cond        *sync.Cond
-	frame       []byte
-	placeholder []byte
-	version     uint64
-	lastAt      time.Time
-	realFrames  uint64
-	realBytes   uint64
+	mu         sync.Mutex
+	cond       *sync.Cond
+	frame      []byte
+	version    uint64
+	lastAt     time.Time
+	realFrames uint64
+	realBytes  uint64
 }
 
 func newMJPEGHub() *mjpegHub {
 	hub := &mjpegHub{}
 	hub.cond = sync.NewCond(&hub.mu)
-	hub.placeholder = createPlaceholderJPEG(1280, 720)
-	hub.frame = append([]byte(nil), hub.placeholder...)
-	hub.version = 1
+	hub.frame = nil
+	hub.version = 0
 	hub.lastAt = time.Time{}
 	return hub
 }
@@ -181,13 +175,13 @@ func (h *mjpegHub) publish(frame []byte) {
 	h.mu.Unlock()
 }
 
-func (h *mjpegHub) snapshot() []byte {
+func (h *mjpegHub) snapshot() ([]byte, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.frame) == 0 {
-		return append([]byte(nil), h.placeholder...)
+		return nil, false
 	}
-	return append([]byte(nil), h.frame...)
+	return append([]byte(nil), h.frame...), true
 }
 
 func (h *mjpegHub) lastFrameAt() time.Time {
@@ -556,7 +550,17 @@ func (s *server) startStream() error {
 	webInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=65536&buffer_size=262144&overrun_nonfatal=1", s.cfg.WebInPort)
 
 	webErr := s.webRelay.start(webInput, s.cfg.WebPreviewWidth, s.cfg.WebPreviewFPS)
-	hdmiErr := s.startHdmiPlayer(hdmiInput)
+	hdmiErr := error(nil)
+	if webErr != nil {
+		hdmiErr = s.startHdmiPlayer(hdmiInput)
+	} else {
+		_, _, _, lastFrameAt := s.streamHub.liveStats()
+		if !lastFrameAt.IsZero() && time.Since(lastFrameAt) <= 5*time.Second {
+			hdmiErr = s.startHdmiPlayer(hdmiInput)
+		} else {
+			s.addEvent("hdmi start deferred: waiting for first live frame")
+		}
+	}
 
 	if hdmiErr != nil && webErr != nil {
 		s.addEvent("stream start failed: hdmi=%v web=%v", hdmiErr, webErr)
@@ -601,7 +605,11 @@ func (s *server) handleMJPEGStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
-	frame := s.streamHub.snapshot()
+	frame, ok := s.streamHub.snapshot()
+	if !ok {
+		http.Error(w, "no live frame yet", http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Expires", "0")
@@ -611,7 +619,29 @@ func (s *server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) startHdmiPlayer(input string) error {
+	if ffplayPath, err := exec.LookPath("ffplay"); err == nil {
+		s.addEvent("hdmi backend selected: ffplay")
+		return s.hdmi.start("hdmi-player", ffplayPath, []string{
+			"XDG_RUNTIME_DIR=/run/pihub",
+			"SDL_VIDEODRIVER=kmsdrm",
+			"SDL_AUDIODRIVER=dummy",
+		},
+			"-hide_banner",
+			"-loglevel", "warning",
+			"-fflags", "nobuffer+discardcorrupt+genpts",
+			"-flags", "low_delay",
+			"-analyzeduration", "0",
+			"-probesize", "32",
+			"-sync", "video",
+			"-framedrop",
+			"-nostats",
+			"-fs",
+			input,
+		)
+	}
+
 	if mpvPath, err := exec.LookPath("mpv"); err == nil {
+		s.addEvent("hdmi backend selected: mpv")
 		return s.hdmi.start("hdmi-player", mpvPath, []string{
 			"XDG_RUNTIME_DIR=/run/pihub",
 			"SDL_VIDEODRIVER=kmsdrm",
@@ -625,29 +655,13 @@ func (s *server) startHdmiPlayer(input string) error {
 			"--demuxer-max-back-bytes=64KiB",
 			"--video-sync=display-desync",
 			"--framedrop=vo",
+			"--force-window=yes",
+			"--idle=yes",
+			"--keep-open=yes",
 			"--fs",
 			"--vo=drm",
 			"--hwdec=no",
 			"--profile=low-latency",
-			input,
-		)
-	}
-
-	if ffplayPath, err := exec.LookPath("ffplay"); err == nil {
-		return s.hdmi.start("hdmi-player", ffplayPath, []string{
-			"XDG_RUNTIME_DIR=/run/pihub",
-			"SDL_VIDEODRIVER=kmsdrm",
-			"SDL_AUDIODRIVER=dummy",
-		},
-			"-hide_banner",
-			"-loglevel", "warning",
-			"-fflags", "nobuffer+discardcorrupt",
-			"-flags", "low_delay",
-			"-analyzeduration", "0",
-			"-probesize", "32",
-			"-sync", "video",
-			"-framedrop",
-			"-fs",
 			input,
 		)
 	}
@@ -707,6 +721,11 @@ func (s *server) startStreamSupervisor(ctx context.Context) {
 					}
 				}
 				if !s.hdmi.running() {
+					_, _, _, lastFrameAt := s.streamHub.liveStats()
+					hasFreshFrame := !lastFrameAt.IsZero() && time.Since(lastFrameAt) <= 5*time.Second
+					if !hasFreshFrame {
+						continue
+					}
 					hdmiInput := fmt.Sprintf("udp://0.0.0.0:%d?fifo_size=65536&buffer_size=262144&overrun_nonfatal=1", s.cfg.HDMIInPort)
 					if err := s.startHdmiPlayer(hdmiInput); err != nil {
 						log.Printf("stream supervisor: hdmi player restart failed: %v", err)
@@ -955,7 +974,6 @@ pre {
 			<div class="row" style="margin-top:10px;">
 				<button id="refreshNow">状態を今すぐ更新</button>
 				<button id="openViewer" class="alt">Webビューアを開く</button>
-				<button id="openSnapshot" class="alt">Snapshotを開く</button>
 			</div>
 		</div>
 
@@ -1091,8 +1109,7 @@ function renderSummary(data) {
 		['hdmi_restarts', String(((p.hdmi || {}).restarts) || 0)],
 		['relay_restarts', String(((p.web_relay || {}).restarts) || 0)],
 		['uptime_sec', String(d.uptime_sec || 0)],
-		['viewer_url', data.viewer_url || '-'],
-		['snapshot_url', data.snapshot_url || '-']
+		['viewer_url', data.viewer_url || '-']
 	];
 	const box = document.getElementById('summary');
 	box.innerHTML = '';
@@ -1219,15 +1236,11 @@ document.getElementById('openViewer').addEventListener('click', function() {
 	}
 });
 
-document.getElementById('openSnapshot').addEventListener('click', function() {
-	if (latestStatus && latestStatus.snapshot_url) {
-		window.open(latestStatus.snapshot_url + '?t=' + Date.now(), '_blank');
-	}
-});
-
 (async function boot() {
+	await refreshNetworks().catch(function(e) {
+		setBanner('warn', 'Wi-Fi一覧取得失敗: ' + e.message);
+	});
 	try {
-		await refreshNetworks();
 		await refreshStatus();
 		await refreshJournal();
 		setBanner('ok', 'PiHub UI ready');
@@ -1250,7 +1263,6 @@ document.getElementById('openSnapshot').addEventListener('click', function() {
 
 func (s *server) handleViewer(w http.ResponseWriter, r *http.Request) {
 	httpAddress := fmt.Sprintf("http://%s:%d/stream.mjpg", detectPrimaryIP(), s.cfg.WebStreamPort)
-	snapshotAddress := fmt.Sprintf("http://%s:%d/snapshot.jpg", detectPrimaryIP(), s.cfg.WebStreamPort)
 	page := fmt.Sprintf(`<!doctype html>
 <html lang="ja">
 <head>
@@ -1268,26 +1280,21 @@ img { width:100vw; height:calc(100vh - 52px); object-fit:contain; background:#00
 <img id="live" src="%s" alt="PiHub stream" />
 <script>
 const streamURL = %q;
-const snapshotURL = %q;
 const live = document.getElementById('live');
 const title = document.getElementById('title');
 let loaded = false;
 live.onload = () => { loaded = true; title.textContent = 'PiHub Viewer - LIVE'; };
 live.onerror = () => {
-	title.textContent = 'PiHub Viewer - SNAPSHOT (stream error)';
-	live.src = snapshotURL + '?t=' + Date.now();
-	setInterval(() => { live.src = snapshotURL + '?t=' + Date.now(); }, 1000);
+	title.textContent = 'PiHub Viewer - STREAM ERROR';
 };
 setTimeout(() => {
 	if (!loaded) {
-		title.textContent = 'PiHub Viewer - SNAPSHOT (no live frame yet)';
-		live.src = snapshotURL + '?t=' + Date.now();
-		setInterval(() => { live.src = snapshotURL + '?t=' + Date.now(); }, 1000);
+		title.textContent = 'PiHub Viewer - NO SIGNAL (waiting for live frame)';
 	}
 }, 3000);
 </script>
 </body>
-</html>`, html.EscapeString(httpAddress), html.EscapeString(httpAddress), httpAddress, snapshotAddress)
+</html>`, html.EscapeString(httpAddress), html.EscapeString(httpAddress), httpAddress)
 	io.WriteString(w, page)
 }
 
@@ -1716,41 +1723,4 @@ func logMiddleware(next http.Handler) http.Handler {
 		log.Printf("%s %s", r.Method, r.URL.Path)
 		next.ServeHTTP(w, r)
 	})
-}
-
-func createPlaceholderJPEG(width, height int) []byte {
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	draw.Draw(img, img.Bounds(), &image.Uniform{C: color.RGBA{R: 11, G: 18, B: 26, A: 255}}, image.Point{}, draw.Src)
-
-	headerH := height / 9
-	draw.Draw(img, image.Rect(0, 0, width, headerH), &image.Uniform{C: color.RGBA{R: 161, G: 98, B: 7, A: 255}}, image.Point{}, draw.Src)
-
-	panel := image.Rect(width/8, height/4, width*7/8, height*3/4)
-	draw.Draw(img, panel, &image.Uniform{C: color.RGBA{R: 31, G: 41, B: 55, A: 255}}, image.Point{}, draw.Src)
-
-	border := color.RGBA{R: 251, G: 191, B: 36, A: 255}
-	for i := 0; i < 6; i++ {
-		x0 := panel.Min.X - i
-		y0 := panel.Min.Y - i
-		x1 := panel.Max.X + i
-		y1 := panel.Max.Y + i
-		draw.Draw(img, image.Rect(x0, y0, x1, y0+1), &image.Uniform{C: border}, image.Point{}, draw.Src)
-		draw.Draw(img, image.Rect(x0, y1-1, x1, y1), &image.Uniform{C: border}, image.Point{}, draw.Src)
-		draw.Draw(img, image.Rect(x0, y0, x0+1, y1), &image.Uniform{C: border}, image.Point{}, draw.Src)
-		draw.Draw(img, image.Rect(x1-1, y0, x1, y1), &image.Uniform{C: border}, image.Point{}, draw.Src)
-	}
-
-	for y := panel.Min.Y + 16; y < panel.Max.Y-16; y += 18 {
-		for x := panel.Min.X + 16; x < panel.Max.X-16; x += 18 {
-			shade := uint8(70)
-			if (x+y)%36 == 0 {
-				shade = 100
-			}
-			draw.Draw(img, image.Rect(x, y, x+6, y+6), &image.Uniform{C: color.RGBA{R: shade, G: shade, B: shade, A: 255}}, image.Point{}, draw.Src)
-		}
-	}
-
-	buf := &bytes.Buffer{}
-	_ = jpeg.Encode(buf, img, &jpeg.Options{Quality: 80})
-	return buf.Bytes()
 }
